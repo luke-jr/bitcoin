@@ -685,6 +685,7 @@ public:
      * @param[in]  bip32derivs whether to fill in bip32 derivation information if available
      * @param[out] n_signed the number of inputs signed by this wallet
      * @param[in] finalize whether to create the final scriptSig or scriptWitness if possible
+     * @param[in]  include_xpubs whether to include global xpubs, or use the automatic policy if unset
      * return error
      */
     std::optional<common::PSBTError> FillPSBT(PartiallySignedTransaction& psbtx,
@@ -694,7 +695,8 @@ public:
                   bool bip32derivs = true,
                   size_t* n_signed = nullptr,
                   bool finalize = true,
-                  std::vector<bilingual_str>* warnings = nullptr) const;
+                  std::vector<bilingual_str>* warnings = nullptr,
+                  std::optional<bool> include_xpubs = std::nullopt) const;
 
     /**
      * Submit the transaction to the node's mempool and then relay to peers.

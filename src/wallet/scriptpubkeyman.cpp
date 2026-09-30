@@ -2801,6 +2801,38 @@ std::optional<PSBTError> DescriptorScriptPubKeyMan::FillPSBT(PartiallySignedTran
     return {};
 }
 
+void DescriptorScriptPubKeyMan::FillPSBTGlobalXpubs(PartiallySignedTransaction& psbtx, bool force) const
+{
+    LOCK(cs_desc_man);
+
+    std::set<int32_t> indices;
+    for (unsigned int i = 0; i < psbtx.tx->vin.size(); ++i) {
+        if (!force && PSBTInputSigned(psbtx.inputs.at(i))) continue;
+
+        CTxOut utxo;
+        if (!psbtx.GetInputUTXO(utxo, i)) continue;
+        const auto it{m_map_script_pub_keys.find(utxo.scriptPubKey)};
+        if (it != m_map_script_pub_keys.end()) indices.insert(it->second);
+    }
+    for (const CTxOut& txout : psbtx.tx->vout) {
+        const auto it{m_map_script_pub_keys.find(txout.scriptPubKey)};
+        if (it != m_map_script_pub_keys.end()) indices.insert(it->second);
+    }
+
+    if (!force && !indices.empty()) {
+        const auto provider{GetSigningProvider(*indices.begin(), /*include_private=*/false)};
+        if (!provider || provider->origins.size() < 2) return;
+    }
+
+    ExtPubKeyOrigins origins;
+    for (const int32_t index : indices) {
+        for (const auto& [origin, xpubs] : m_wallet_descriptor.descriptor->GetExtPubKeyOrigins(&m_wallet_descriptor.cache, index)) {
+            origins[origin].insert(xpubs.begin(), xpubs.end());
+        }
+    }
+    UpdatePSBTGlobalXpubs(psbtx, origins);
+}
+
 std::unique_ptr<CKeyMetadata> DescriptorScriptPubKeyMan::GetMetadata(const CTxDestination& dest) const
 {
     std::unique_ptr<SigningProvider> provider = GetSigningProvider(GetScriptForDestination(dest));

@@ -32,6 +32,13 @@ using util::Split;
 
 namespace {
 
+void SetExtPubKeyVersion(CExtPubKey& xpub)
+{
+    const std::vector<unsigned char>& prefix = Params().Base58Prefix(CChainParams::EXT_PUBLIC_KEY);
+    assert(prefix.size() == sizeof(xpub.version));
+    std::copy(prefix.begin(), prefix.end(), xpub.version);
+}
+
 ////////////////////////////////////////////////////////////////////////////
 // Checksum                                                               //
 ////////////////////////////////////////////////////////////////////////////
@@ -219,6 +226,9 @@ public:
     /** Return the extended public key for this PubkeyProvider, if it has one. */
     virtual std::optional<CExtPubKey> GetRootExtPubKey() const = 0;
 
+    /** Return extended public keys and complete origins for PSBT_GLOBAL_XPUB. */
+    virtual ExtPubKeyOrigins GetExtPubKeyOrigins(const DescriptorCache* cache, const std::optional<KeyOriginInfo>& root_origin, std::optional<int> pos) const = 0;
+
     /** Make a deep copy of this PubkeyProvider */
     virtual std::unique_ptr<PubkeyProvider> Clone() const = 0;
 };
@@ -282,6 +292,10 @@ public:
     {
         return m_provider->GetRootExtPubKey();
     }
+    ExtPubKeyOrigins GetExtPubKeyOrigins(const DescriptorCache* cache, const std::optional<KeyOriginInfo>&, std::optional<int> pos) const override
+    {
+        return m_provider->GetExtPubKeyOrigins(cache, m_origin, pos);
+    }
     std::unique_ptr<PubkeyProvider> Clone() const override
     {
         return std::make_unique<OriginPubkeyProvider>(m_expr_index, m_origin, m_provider->Clone(), m_apostrophe);
@@ -332,6 +346,7 @@ public:
     {
         return std::nullopt;
     }
+    ExtPubKeyOrigins GetExtPubKeyOrigins(const DescriptorCache*, const std::optional<KeyOriginInfo>&, std::optional<int>) const override { return {}; }
     std::unique_ptr<PubkeyProvider> Clone() const override
     {
         return std::make_unique<ConstPubkeyProvider>(m_expr_index, m_pubkey, m_xonly);
@@ -559,6 +574,38 @@ public:
     {
         return m_root_extkey;
     }
+    ExtPubKeyOrigins GetExtPubKeyOrigins(const DescriptorCache* cache, const std::optional<KeyOriginInfo>& root_origin, std::optional<int> pos) const override
+    {
+        size_t last_hardened{0};
+        for (size_t i = 0; i < m_path.size(); ++i) {
+            if (m_path[i] >> 31) last_hardened = i + 1;
+        }
+
+        CExtPubKey xpub{m_root_extkey};
+        if (m_derive == DeriveType::HARDENED) {
+            if (!pos || *pos < 0 || cache == nullptr || !cache->GetCachedDerivedExtPubKey(m_expr_index, *pos, xpub)) return {};
+        } else if (last_hardened > 0) {
+            if (cache == nullptr || !cache->GetCachedLastHardenedExtPubKey(m_expr_index, xpub)) return {};
+        }
+
+        KeyOriginInfo origin;
+        if (root_origin) {
+            origin = *root_origin;
+        } else {
+            if (m_root_extkey.nDepth != 0) return {};
+            const CKeyID keyid{m_root_extkey.pubkey.GetID()};
+            std::copy(keyid.begin(), keyid.begin() + sizeof(origin.fingerprint), origin.fingerprint);
+        }
+        origin.path.insert(origin.path.end(), m_path.begin(), m_path.begin() + last_hardened);
+        if (m_derive == DeriveType::HARDENED) {
+            origin.path.insert(origin.path.end(), m_path.begin() + last_hardened, m_path.end());
+            origin.path.push_back(static_cast<uint32_t>(*pos) | 0x80000000UL);
+        }
+        if (origin.path.size() != xpub.nDepth) return {};
+
+        SetExtPubKeyVersion(xpub);
+        return {{std::move(origin), {std::move(xpub)}}};
+    }
     std::unique_ptr<PubkeyProvider> Clone() const override
     {
         return std::make_unique<BIP32PubkeyProvider>(m_expr_index, m_root_extkey, m_path, m_derive, m_apostrophe);
@@ -777,6 +824,24 @@ public:
         for (const auto& arg : m_subdescriptor_args) {
             arg->GetPubKeys(pubkeys, ext_pubs);
         }
+    }
+
+    // NOLINTNEXTLINE(misc-no-recursion)
+    ExtPubKeyOrigins GetExtPubKeyOrigins(const DescriptorCache* cache, std::optional<int> pos) const override
+    {
+        ExtPubKeyOrigins out;
+        const auto merge = [&out](ExtPubKeyOrigins&& xpubs) {
+            for (auto& [origin, keys] : xpubs) {
+                out[origin].insert(keys.begin(), keys.end());
+            }
+        };
+        for (const auto& p : m_pubkey_args) {
+            merge(p->GetExtPubKeyOrigins(cache, std::nullopt, pos));
+        }
+        for (const auto& arg : m_subdescriptor_args) {
+            merge(arg->GetExtPubKeyOrigins(cache, pos));
+        }
+        return out;
     }
 
     virtual std::unique_ptr<DescriptorImpl> Clone() const = 0;

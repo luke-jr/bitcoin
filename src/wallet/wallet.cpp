@@ -2339,7 +2339,7 @@ bool CWallet::SignTransaction(CMutableTransaction& tx, const std::map<COutPoint,
     return false;
 }
 
-std::optional<PSBTError> CWallet::FillPSBT(PartiallySignedTransaction& psbtx, bool& complete, int sighash_type, bool sign, bool bip32derivs, size_t * n_signed, bool finalize, std::vector<bilingual_str>* warnings) const
+std::optional<PSBTError> CWallet::FillPSBT(PartiallySignedTransaction& psbtx, bool& complete, int sighash_type, bool sign, bool bip32derivs, size_t * n_signed, bool finalize, std::vector<bilingual_str>* warnings, std::optional<bool> include_xpubs) const
 {
     // Signing opts in wherever the fork is scheduled.
     if (n_signed) {
@@ -2368,6 +2368,17 @@ std::optional<PSBTError> CWallet::FillPSBT(PartiallySignedTransaction& psbtx, bo
         }
     }
 
+    // External signers need xpubs before signing; automatic mode is refreshed
+    // afterwards so the returned PSBT only includes unfinished inputs.
+    const bool automatic_xpubs{!include_xpubs && bip32derivs};
+    decltype(psbtx.m_xpubs) original_xpubs;
+    if (sign && automatic_xpubs) original_xpubs = psbtx.m_xpubs;
+    if (include_xpubs.value_or(bip32derivs)) {
+        for (ScriptPubKeyMan* spk_man : GetAllScriptPubKeyMans()) {
+            spk_man->FillPSBTGlobalXpubs(psbtx, include_xpubs == true);
+        }
+    }
+
     const PrecomputedTransactionData txdata = PrecomputePSBTData(psbtx);
 
     // Fill in information from ScriptPubKeyMans
@@ -2380,6 +2391,13 @@ std::optional<PSBTError> CWallet::FillPSBT(PartiallySignedTransaction& psbtx, bo
 
         if (n_signed) {
             (*n_signed) += n_signed_this_spkm;
+        }
+    }
+
+    if (sign && automatic_xpubs) {
+        psbtx.m_xpubs = std::move(original_xpubs);
+        for (ScriptPubKeyMan* spk_man : GetAllScriptPubKeyMans()) {
+            spk_man->FillPSBTGlobalXpubs(psbtx, /*force=*/false);
         }
     }
 

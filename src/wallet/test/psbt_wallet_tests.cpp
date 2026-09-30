@@ -66,6 +66,46 @@ BOOST_AUTO_TEST_CASE(psbt_updater_test)
     bool complete = true;
     BOOST_REQUIRE(!m_wallet.FillPSBT(psbtx, complete, SIGHASH_ALL, false, true));
 
+    size_t global_xpubs{0};
+    for (const auto& [_, xpubs] : psbtx.m_xpubs) {
+        global_xpubs += xpubs.size();
+    }
+    BOOST_CHECK_EQUAL(global_xpubs, 4);
+    psbtx.m_xpubs.clear();
+
+    auto signed_psbt{psbtx};
+    BOOST_REQUIRE(!m_wallet.FillPSBT(signed_psbt, complete, SIGHASH_ALL, true, true));
+    BOOST_CHECK(complete);
+    BOOST_CHECK(signed_psbt.m_xpubs.empty());
+
+    BOOST_REQUIRE(!m_wallet.FillPSBT(psbtx, complete, SIGHASH_ALL, false, true, nullptr, true, nullptr, false));
+    BOOST_CHECK(psbtx.m_xpubs.empty());
+
+    psbtx.inputs[0].final_script_sig = CScript() << OP_0;
+    BOOST_REQUIRE(!m_wallet.FillPSBT(psbtx, complete, SIGHASH_ALL, false, true));
+    global_xpubs = 0;
+    for (const auto& [_, xpubs] : psbtx.m_xpubs) {
+        global_xpubs += xpubs.size();
+    }
+    BOOST_CHECK_EQUAL(global_xpubs, 2);
+    psbtx.m_xpubs.clear();
+
+    psbtx.inputs[1].final_script_sig = CScript() << OP_0;
+    BOOST_REQUIRE(!m_wallet.FillPSBT(psbtx, complete, SIGHASH_ALL, false, true));
+    BOOST_CHECK(psbtx.m_xpubs.empty());
+
+    BOOST_REQUIRE(!m_wallet.FillPSBT(psbtx, complete, SIGHASH_ALL, false, false, nullptr, true, nullptr, true));
+    global_xpubs = 0;
+    for (const auto& [_, xpubs] : psbtx.m_xpubs) {
+        global_xpubs += xpubs.size();
+    }
+    BOOST_CHECK_EQUAL(global_xpubs, 6);
+    psbtx.m_xpubs.clear();
+
+    for (PSBTInput& input : psbtx.inputs) {
+        input.final_script_sig.clear();
+    }
+
     // Get the final tx
     DataStream ssTx{};
     ssTx << psbtx;

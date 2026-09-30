@@ -32,6 +32,7 @@
 #include <rpc/server.h>
 #include <rpc/server_util.h>
 #include <rpc/util.h>
+#include <script/descriptor.h>
 #include <script/script.h>
 #include <script/sign.h>
 #include <script/signingprovider.h>
@@ -171,9 +172,24 @@ static std::vector<RPCArg> CreateTxDoc()
     };
 }
 
+static void SetXpubOptions(const UniValue& options, bool include_by_default, std::optional<std::pair<const DescriptorXpubMap*, bool>>& xpub_options)
+{
+    const UniValue& include_xpubs{options.find_value("include_xpubs")};
+    if (!include_xpubs.isNull()) {
+        if (include_xpubs.get_bool()) {
+            Assume(xpub_options.has_value());
+            xpub_options->second = true;
+        } else {
+            xpub_options.reset();
+        }
+    } else if (!include_by_default) {
+        xpub_options.reset();
+    }
+}
+
 // Update PSBT with information from the mempool, the UTXO set, the txindex, and the provided descriptors.
 // Optionally, sign the inputs that we can using information from the descriptors.
-PartiallySignedTransaction ProcessPSBT(const std::string& psbt_string, const std::any& context, const HidingSigningProvider& provider, int sighash_type, const std::optional<std::vector<CTransactionRef>>& prev_txs, bool finalize)
+PartiallySignedTransaction ProcessPSBT(const std::string& psbt_string, const std::any& context, const HidingSigningProvider& provider, int sighash_type, const std::optional<std::vector<CTransactionRef>>& prev_txs, bool finalize, std::optional<std::pair<const DescriptorXpubMap*, bool /*force_xpubs*/>> xpub_options = std::nullopt)
 {
     // Unserialize the transactions
     PartiallySignedTransaction psbtx;
@@ -259,8 +275,24 @@ PartiallySignedTransaction ProcessPSBT(const std::string& psbt_string, const std
 
     const PrecomputedTransactionData& txdata = PrecomputePSBTData(psbtx);
 
+    ExtPubKeyOrigins xpubs;
+    const bool force_xpubs{xpub_options && xpub_options->second};
+    const auto add_script_xpubs = [&](const CScript& script) {
+        if (!xpub_options) return;
+        const DescriptorXpubMap& descriptor_xpubs{*xpub_options->first};
+        const auto it{descriptor_xpubs.find(script)};
+        if (it == descriptor_xpubs.end() || (!force_xpubs && !it->second.multi_key)) return;
+        for (const auto& [origin, origin_xpubs] : it->second.xpubs) {
+            xpubs[origin].insert(origin_xpubs.begin(), origin_xpubs.end());
+        }
+    };
     for (unsigned int i = 0; i < psbtx.tx->vin.size(); ++i) {
-        if (PSBTInputSigned(psbtx.inputs.at(i))) {
+        const bool input_signed{PSBTInputSigned(psbtx.inputs.at(i))};
+        if (input_signed) {
+            if (force_xpubs) {
+                CTxOut utxo;
+                if (psbtx.GetInputUTXO(utxo, i)) add_script_xpubs(utxo.scriptPubKey);
+            }
             continue;
         }
 
@@ -269,12 +301,22 @@ PartiallySignedTransaction ProcessPSBT(const std::string& psbt_string, const std
         // We only actually care about those if our signing provider doesn't hide private
         // information, as is the case with `descriptorprocesspsbt`
         SignPSBTInput(provider, psbtx, /*index=*/i, &txdata, sighash_type, /*out_sigdata=*/nullptr, finalize);
+
+        if (force_xpubs || !PSBTInputSigned(psbtx.inputs.at(i))) {
+            CTxOut utxo;
+            if (psbtx.GetInputUTXO(utxo, i)) add_script_xpubs(utxo.scriptPubKey);
+        }
     }
 
     // Update script/keypath information using descriptor data.
     for (unsigned int i = 0; i < psbtx.tx->vout.size(); ++i) {
         UpdatePSBTOutput(provider, psbtx, i);
     }
+
+    for (const CTxOut& txout : psbtx.tx->vout) {
+        add_script_xpubs(txout.scriptPubKey);
+    }
+    if (xpub_options) UpdatePSBTGlobalXpubs(psbtx, xpubs);
 
     RemoveUnnecessaryTransactions(psbtx, /*sighash_type=*/1);
 
@@ -1753,6 +1795,9 @@ static RPCHelpMan utxoupdatepsbt()
                 {"prevtxs", RPCArg::Type::ARR, RPCArg::Optional::OMITTED, "An array of dependant serialized transactions as hex", {
                     {"", RPCArg::Type::STR, RPCArg::Optional::OMITTED, "A serialized previous transaction in hex"},
                 }},
+                {"options", RPCArg::Type::OBJ_NAMED_PARAMS, RPCArg::Optional::OMITTED, "", {
+                    {"include_xpubs", RPCArg::Type::BOOL, RPCArg::Optional::OMITTED, "Include global xpubs. By default, include them for unfinished multi-key inputs and multi-key outputs."},
+                }, RPCArgOptions{.oneline_description="options"}},
             },
             RPCResult {
                     RPCResult::Type::STR, "", "The base64-encoded partially signed transaction with inputs updated"
@@ -1762,12 +1807,18 @@ static RPCHelpMan utxoupdatepsbt()
             },
         [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
 {
-    // Parse descriptors, if any.
     FlatSigningProvider provider;
+    DescriptorXpubMap descriptor_xpubs;
+    std::optional<std::pair<const DescriptorXpubMap*, bool>> xpub_options{std::in_place, &descriptor_xpubs, false};
+    UniValue options{request.params[3].isNull() ? UniValue::VOBJ : request.params[3]};
+    RPCTypeCheckObj(options, {{"include_xpubs", UniValueType(UniValue::VBOOL)}}, true, true);
+    SetXpubOptions(options, /*include_by_default=*/true, xpub_options);
+
+    // Parse descriptors, if any.
     if (!request.params[1].isNull()) {
         auto descs = request.params[1].get_array();
         for (size_t i = 0; i < descs.size(); ++i) {
-            EvalDescriptorStringOrObject(descs[i], provider);
+            EvalDescriptorStringOrObject(descs[i], provider, /*expand_priv=*/false, xpub_options ? &descriptor_xpubs : nullptr);
         }
     }
 
@@ -1783,7 +1834,8 @@ static RPCHelpMan utxoupdatepsbt()
         HidingSigningProvider(&provider, /*hide_secret=*/true, /*hide_origin=*/false),
         /*sighash_type=*/SIGHASH_ALL,
         /*prev_txs=*/prev_txns,
-        /*finalize=*/false);
+        /*finalize=*/false,
+        xpub_options);
 
     DataStream ssTx{};
     ssTx << psbtx;
@@ -2030,6 +2082,7 @@ RPCHelpMan descriptorprocesspsbt()
                                 RPCArgOptions{.also_positional = true}},
                             {"bip32derivs", RPCArg::Type::BOOL, RPCArg::Default{true}, "Include BIP 32 derivation paths for public keys if we know them", RPCArgOptions{.also_positional = true}},
                             {"finalize", RPCArg::Type::BOOL, RPCArg::Default{true}, "Also finalize inputs if possible", RPCArgOptions{.also_positional = true}},
+                            {"include_xpubs", RPCArg::Type::BOOL, RPCArg::Optional::OMITTED, "Include global xpubs. By default, include them for unfinished multi-key inputs and multi-key outputs when BIP 32 derivation paths are included."},
                             {"prevtxs", RPCArg::Type::ARR, RPCArg::Optional::OMITTED, "An array of dependant serialized transactions as hex", {
                                 {"", RPCArg::Type::STR, RPCArg::Optional::OMITTED, "A serialized previous transaction in hex"},
                             }},
@@ -2052,19 +2105,16 @@ RPCHelpMan descriptorprocesspsbt()
                 },
         [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
 {
-    // Add descriptor information to a signing provider
     FlatSigningProvider provider;
-
-    auto descs = request.params[1].get_array();
-    for (size_t i = 0; i < descs.size(); ++i) {
-        EvalDescriptorStringOrObject(descs[i], provider, /*expand_priv=*/true);
-    }
+    DescriptorXpubMap descriptor_xpubs;
+    std::optional<std::pair<const DescriptorXpubMap*, bool>> xpub_options{std::in_place, &descriptor_xpubs, false};
 
     // Get options
     bool bip32derivs = true;
     bool finalize = true;
     int sighash_type = ParseSighashString(NullUniValue); // Use ParseSighashString default
     std::vector<CTransactionRef> prev_txns;
+    UniValue options{UniValue::VOBJ};
     if (request.params[2].isStr() || request.params[2].isNull()) {
         // Old style positional parameters
         sighash_type = ParseSighashString(request.params[2]);
@@ -2072,11 +2122,12 @@ RPCHelpMan descriptorprocesspsbt()
         finalize = request.params[4].isNull() ? true : request.params[4].get_bool();
     } else {
         // New style options are in an object
-        UniValue options = request.params[2];
+        options = request.params[2];
         RPCTypeCheckObj(options,
             {
                 {"bip32derivs", UniValueType(UniValue::VBOOL)},
                 {"finalize", UniValueType(UniValue::VBOOL)},
+                {"include_xpubs", UniValueType(UniValue::VBOOL)},
                 {"prevtxs", UniValueType(UniValue::VARR)},
                 {"sighashtype", UniValueType(UniValue::VSTR)},
             },
@@ -2098,6 +2149,13 @@ RPCHelpMan descriptorprocesspsbt()
             throw std::runtime_error(self.ToString());
         }
     }
+    SetXpubOptions(options, /*include_by_default=*/bip32derivs, xpub_options);
+
+    // Add descriptor information to a signing provider
+    auto descs = request.params[1].get_array();
+    for (size_t i = 0; i < descs.size(); ++i) {
+        EvalDescriptorStringOrObject(descs[i], provider, /*expand_priv=*/true, xpub_options ? &descriptor_xpubs : nullptr);
+    }
 
     const PartiallySignedTransaction& psbtx = ProcessPSBT(
         request.params[0].get_str(),
@@ -2105,7 +2163,8 @@ RPCHelpMan descriptorprocesspsbt()
         HidingSigningProvider(&provider, /*hide_secret=*/false, !bip32derivs),
         sighash_type,
         /*prev_txs=*/prev_txns,
-        finalize);
+        finalize,
+        xpub_options);
 
     // Check whether or not all of the inputs are now signed
     bool complete = true;

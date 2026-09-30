@@ -1378,7 +1378,7 @@ std::pair<int64_t, int64_t> ParseDescriptorRange(const UniValue& value)
     return {low, high};
 }
 
-std::vector<CScript> EvalDescriptorStringOrObject(const UniValue& scanobject, FlatSigningProvider& provider, const bool expand_priv)
+std::vector<CScript> EvalDescriptorStringOrObject(const UniValue& scanobject, FlatSigningProvider& provider, const bool expand_priv, DescriptorXpubMap* descriptor_xpubs)
 {
     std::string desc_str;
     std::pair<int64_t, int64_t> range = {0, 1000};
@@ -1409,9 +1409,22 @@ std::vector<CScript> EvalDescriptorStringOrObject(const UniValue& scanobject, Fl
     for (int i = range.first; i <= range.second; ++i) {
         for (const auto& desc : descs) {
             std::vector<CScript> scripts;
-            if (!desc->Expand(i, provider, scripts, provider)) {
+            DescriptorCache cache;
+            FlatSigningProvider descriptor_provider;
+            if (!desc->Expand(i, provider, scripts, descriptor_provider, descriptor_xpubs ? &cache : nullptr)) {
                 throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, strprintf("Cannot derive script without private keys: '%s'", desc_str));
             }
+            if (descriptor_xpubs) {
+                const auto xpubs{desc->GetExtPubKeyOrigins(&cache, i)};
+                for (const CScript& script : scripts) {
+                    auto& descriptor_data{(*descriptor_xpubs)[script]};
+                    descriptor_data.multi_key |= descriptor_provider.origins.size() > 1;
+                    for (const auto& [origin, origin_xpubs] : xpubs) {
+                        descriptor_data.xpubs[origin].insert(origin_xpubs.begin(), origin_xpubs.end());
+                    }
+                }
+            }
+            provider.Merge(std::move(descriptor_provider));
             if (expand_priv) {
                 desc->ExpandPrivate(/*pos=*/i, provider, /*out=*/provider);
             }

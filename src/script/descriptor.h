@@ -10,10 +10,13 @@
 #include <script/sign.h>
 #include <script/signingprovider.h>
 
+#include <map>
 #include <optional>
+#include <set>
 #include <vector>
 
 using ExtPubKeyMap = std::unordered_map<uint32_t, CExtPubKey>;
+using ExtPubKeyOrigins = std::map<KeyOriginInfo, std::set<CExtPubKey>>;
 
 /** Cache for single descriptor's derived extended pubkeys */
 class DescriptorCache {
@@ -165,6 +168,15 @@ struct Descriptor {
      * @param[out] ext_pubs Any extended public keys
      */
     virtual void GetPubKeys(std::set<CPubKey>& pubkeys, std::set<CExtPubKey>& ext_pubs) const = 0;
+
+    /** Return extended public keys usable to derive this descriptor's public keys.
+     *
+     * Each key is associated with its complete origin as required by
+     * PSBT_GLOBAL_XPUB. If a descriptor contains hardened derivation, the cache
+     * must contain the extended public key at the last hardened step. Ranged
+     * descriptors use `pos` to return keys specific to a transaction.
+     */
+    virtual ExtPubKeyOrigins GetExtPubKeyOrigins(const DescriptorCache* cache = nullptr, std::optional<int> pos = std::nullopt) const = 0;
 };
 
 /** Parse a `descriptor` string. Included private keys are put in `out`.

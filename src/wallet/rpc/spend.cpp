@@ -1742,6 +1742,7 @@ RPCHelpMan walletprocesspsbt()
                                 RPCArgOptions{.also_positional = true}},
                             {"bip32derivs", RPCArg::Type::BOOL, RPCArg::Default{true}, "Include BIP 32 derivation paths for public keys if we know them", RPCArgOptions{.also_positional = true}},
                             {"finalize", RPCArg::Type::BOOL, RPCArg::Default{true}, "Also finalize inputs if possible", RPCArgOptions{.also_positional = true}},
+                            {"include_xpubs", RPCArg::Type::BOOL, RPCArg::Optional::OMITTED, "Include global xpubs. By default, include them for unfinished multi-key inputs and multi-key outputs when BIP 32 derivation paths are included."},
                         },
                     RPCArgOptions{.oneline_description="options"}},
                     {"sighashtype", RPCArg::Type::STR, RPCArg::Default{"DEFAULT"}, "for backwards compatibility", RPCArgOptions{.hidden=true}},
@@ -1781,6 +1782,7 @@ RPCHelpMan walletprocesspsbt()
     bool sign = true;
     bool bip32derivs = true;
     bool finalize = true;
+    std::optional<bool> include_xpubs;
     int nHashType = ParseSighashString(NullUniValue); // Use ParseSighashString default
     if (request.params[1].isBool() || request.params[1].isNull()) {
         // Old style positional parameters
@@ -1796,6 +1798,7 @@ RPCHelpMan walletprocesspsbt()
                 {"sign", UniValueType(UniValue::VBOOL)},
                 {"bip32derivs", UniValueType(UniValue::VBOOL)},
                 {"finalize", UniValueType(UniValue::VBOOL)},
+                {"include_xpubs", UniValueType(UniValue::VBOOL)},
                 {"sighashtype", UniValueType(UniValue::VSTR)},
             },
             true, true);
@@ -1807,6 +1810,9 @@ RPCHelpMan walletprocesspsbt()
         }
         if (options.exists("finalize")) {
             finalize = options["finalize"].get_bool();
+        }
+        if (options.exists("include_xpubs")) {
+            include_xpubs = options["include_xpubs"].get_bool();
         }
         if (options.exists("sighashtype")) {
             nHashType = ParseSighashString(options["sighashtype"]);
@@ -1824,7 +1830,7 @@ RPCHelpMan walletprocesspsbt()
 
     std::vector<bilingual_str> warnings;
     const auto err{wallet.FillPSBT(psbtx, complete, nHashType, sign, bip32derivs, nullptr, finalize,
-                                   &warnings)};
+                                   &warnings, include_xpubs)};
     if (err) {
         throw JSONRPCPSBTError(*err);
     }
@@ -1907,6 +1913,7 @@ RPCHelpMan walletcreatefundedpsbt()
                             },
                             {"max_tx_weight", RPCArg::Type::NUM, RPCArg::Default{MAX_STANDARD_TX_WEIGHT}, "The maximum acceptable transaction weight.\n"
                                                           "Transaction building will fail if this can not be satisfied."},
+                            {"include_xpubs", RPCArg::Type::BOOL, RPCArg::Optional::OMITTED, "Include global xpubs. By default, include them for unfinished multi-key inputs and multi-key outputs when BIP 32 derivation paths are included."},
                         },
                         FundTxDoc()),
                         RPCArgOptions{.oneline_description="options"}},
@@ -1955,7 +1962,11 @@ RPCHelpMan walletcreatefundedpsbt()
     // Clear tx.vout since it is not meant to be used now that we are passing outputs directly.
     // This sets us up for a future PR to completely remove tx from the function signature in favor of passing inputs directly
     rawTx.vout.clear();
-    auto txr = FundTransaction(wallet, rawTx, recipients, options, coin_control, /*override_min_fee=*/true);
+    UniValue fund_options{UniValue::VOBJ};
+    for (const std::string& key : options.getKeys()) {
+        if (key != "include_xpubs") fund_options.pushKV(key, options[key]);
+    }
+    auto txr = FundTransaction(wallet, rawTx, recipients, fund_options, coin_control, /*override_min_fee=*/true);
     rawTx = CMutableTransaction(*txr.tx);
 
     if (request.params[2].isNull()) {
@@ -1967,8 +1978,11 @@ RPCHelpMan walletcreatefundedpsbt()
 
     // Fill transaction with out data but don't sign
     bool bip32derivs = request.params[4].isNull() ? true : request.params[4].get_bool();
+    std::optional<bool> include_xpubs;
+    if (options.exists("include_xpubs")) include_xpubs = options["include_xpubs"].get_bool();
     bool complete = true;
-    const auto err{wallet.FillPSBT(psbtx, complete, 1, /*sign=*/false, /*bip32derivs=*/bip32derivs)};
+    const auto err{wallet.FillPSBT(psbtx, complete, 1, /*sign=*/false, /*bip32derivs=*/bip32derivs,
+                                   /*n_signed=*/nullptr, /*finalize=*/true, /*warnings=*/nullptr, include_xpubs)};
     if (err) {
         throw JSONRPCPSBTError(*err);
     }

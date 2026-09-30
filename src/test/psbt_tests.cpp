@@ -2,6 +2,7 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or https://opensource.org/license/mit/.
 
+#include <key_io.h>
 #include <psbt.h>
 #include <test/util/setup_common.h>
 
@@ -56,6 +57,28 @@ BOOST_AUTO_TEST_CASE(merge_proprietary_fields)
     const auto output_it = left.outputs[0].m_proprietary.find(right_prop);
     BOOST_REQUIRE(output_it != left.outputs[0].m_proprietary.end());
     BOOST_CHECK(output_it->value == right_prop.value);
+}
+
+BOOST_AUTO_TEST_CASE(update_global_xpubs)
+{
+    const CExtPubKey xpub{DecodeExtKey("xprv9s21ZrQH143K2LE7W4Xf3jATf9jECxSb7wj91ZnmY4qEJrS66Qru9RFqq8xbkgT32ya6HqYJweFdJUEDf5Q6JFV7jMiUws7kQfe6Tv4RbfN").Neuter()};
+    KeyOriginInfo origin1{};
+    KeyOriginInfo origin2{};
+    origin2.fingerprint[0] = 1;
+
+    PartiallySignedTransaction psbt;
+    UpdatePSBTGlobalXpubs(psbt, {{origin1, {xpub}}});
+    BOOST_REQUIRE_EQUAL(psbt.m_xpubs.size(), 1);
+    BOOST_CHECK(psbt.m_xpubs.at(origin1).contains(xpub));
+
+    UpdatePSBTGlobalXpubs(psbt, {{origin2, {xpub}}});
+    BOOST_REQUIRE_EQUAL(psbt.m_xpubs.size(), 1);
+    BOOST_CHECK(psbt.m_xpubs.at(origin1).contains(xpub));
+
+    PartiallySignedTransaction conflicting;
+    UpdatePSBTGlobalXpubs(conflicting, {{origin1, {xpub}}, {origin2, {xpub}}});
+    BOOST_REQUIRE_EQUAL(conflicting.m_xpubs.size(), 1);
+    BOOST_CHECK(conflicting.m_xpubs.at(origin1).contains(xpub));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

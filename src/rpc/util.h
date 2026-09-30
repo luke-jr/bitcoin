@@ -25,6 +25,7 @@
 #include <initializer_list>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -151,8 +152,14 @@ UniValue JSONRPCTransactionError(node::TransactionError terr, const std::string&
 //! Parse a JSON range specified as int64, or [int64, int64]
 std::pair<int64_t, int64_t> ParseDescriptorRange(const UniValue& value);
 
+struct DescriptorXpubs {
+    bool multi_key{false};
+    std::map<KeyOriginInfo, std::set<CExtPubKey>> xpubs;
+};
+using DescriptorXpubMap = std::map<CScript, DescriptorXpubs>;
+
 /** Evaluate a descriptor given as a string, or as a {"desc":...,"range":...} object, with default range of 1000. */
-std::vector<CScript> EvalDescriptorStringOrObject(const UniValue& scanobject, FlatSigningProvider& provider, const bool expand_priv = false);
+std::vector<CScript> EvalDescriptorStringOrObject(const UniValue& scanobject, FlatSigningProvider& provider, const bool expand_priv = false, DescriptorXpubMap* descriptor_xpubs = nullptr);
 
 /** Parses a vector of transactions from a univalue array. */
 std::vector<CTransactionRef> ParseTransactionVector(const UniValue txns_param);

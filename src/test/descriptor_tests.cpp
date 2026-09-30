@@ -2,17 +2,21 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <key_io.h>
 #include <pubkey.h>
 #include <script/descriptor.h>
 #include <script/sign.h>
 #include <test/util/setup_common.h>
+#include <util/bip32.h>
 #include <util/strencodings.h>
 #include <util/string.h>
 
 #include <boost/test/unit_test.hpp>
 
 #include <optional>
+#include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace util::hex_literals;
@@ -1073,6 +1077,62 @@ BOOST_AUTO_TEST_CASE(descriptor_test)
     CheckInferDescriptor("76a914a31725c74421fadc50d35520ab8751ed120af80588ac", "pkh(04c56fe4a92d401bcbf1b3dfbe4ac3dac5602ca155a3681497f02c1b9a733b92d704e2da6ec4162e4846af9236ef4171069ac8b7f8234a8405b6cadd96f34f5a31)", {}, {{"04c56fe4a92d401bcbf1b3dfbe4ac3dac5602ca155a3681497f02c1b9a733b92d704e2da6ec4162e4846af9236ef4171069ac8b7f8234a8405b6cadd96f34f5a31", ""}});
     // Infer pk() from p2pk with uncompressed key
     CheckInferDescriptor("4104032540df1d3c7070a8ab3a9cdd304dfc7fd1e6541369c53c4c3310b2537d91059afc8b8e7673eb812a32978dabb78c40f2e423f7757dca61d11838c7aeeb5220ac", "pk(04032540df1d3c7070a8ab3a9cdd304dfc7fd1e6541369c53c4c3310b2537d91059afc8b8e7673eb812a32978dabb78c40f2e423f7757dca61d11838c7aeeb5220)", {}, {{"04032540df1d3c7070a8ab3a9cdd304dfc7fd1e6541369c53c4c3310b2537d91059afc8b8e7673eb812a32978dabb78c40f2e423f7757dca61d11838c7aeeb5220", ""}});
+}
+
+BOOST_AUTO_TEST_CASE(descriptor_extpubkey_origins)
+{
+    const std::string master_key{"xprv9s21ZrQH143K2LE7W4Xf3jATf9jECxSb7wj91ZnmY4qEJrS66Qru9RFqq8xbkgT32ya6HqYJweFdJUEDf5Q6JFV7jMiUws7kQfe6Tv4RbfN"};
+    const CExtKey master{DecodeExtKey(master_key)};
+    BOOST_REQUIRE(master.key.IsValid());
+    const std::string fingerprint{HexStr(master.Neuter().pubkey.GetID()).substr(0, 8)};
+
+    CExtKey account0;
+    CExtKey account1;
+    BOOST_REQUIRE(master.Derive(account0, 0x80000000));
+    BOOST_REQUIRE(master.Derive(account1, 0x80000001));
+    const std::string account0_xpub{EncodeExtPubKey(account0.Neuter())};
+    const std::string account1_xpub{EncodeExtPubKey(account1.Neuter())};
+
+    FlatSigningProvider keys;
+    std::string error;
+    auto descriptors = Parse("wsh(multi(2,[" + fingerprint + "/0h]" + account0_xpub + "/0/*,[" + fingerprint + "/1h]" + account1_xpub + "/0/*))", keys, error, /*require_checksum=*/false);
+    BOOST_REQUIRE_MESSAGE(descriptors.size() == 1, error);
+
+    const auto format_xpubs = [](const ExtPubKeyOrigins& origins) {
+        std::set<std::pair<std::string, std::string>> result;
+        const auto& version = Params().Base58Prefix(CChainParams::EXT_PUBLIC_KEY);
+        for (const auto& [origin, xpubs] : origins) {
+            for (const CExtPubKey& xpub : xpubs) {
+                BOOST_CHECK(std::equal(version.begin(), version.end(), xpub.version));
+                result.emplace(HexStr(origin.fingerprint) + FormatHDKeypath(origin.path), EncodeExtPubKey(xpub));
+            }
+        }
+        return result;
+    };
+    const std::set<std::pair<std::string, std::string>> expected_accounts{{fingerprint + "/0h", account0_xpub}, {fingerprint + "/1h", account1_xpub}};
+    BOOST_CHECK(format_xpubs(descriptors.front()->GetExtPubKeyOrigins()) == expected_accounts);
+
+    FlatSigningProvider hardened_keys;
+    auto hardened = Parse("wpkh(" + master_key + "/0h/0/*)", hardened_keys, error, /*require_checksum=*/false);
+    BOOST_REQUIRE_MESSAGE(hardened.size() == 1, error);
+    BOOST_CHECK(hardened.front()->GetExtPubKeyOrigins().empty());
+
+    DescriptorCache cache;
+    FlatSigningProvider expanded;
+    std::vector<CScript> scripts;
+    BOOST_REQUIRE(hardened.front()->Expand(0, hardened_keys, scripts, expanded, &cache));
+    const std::set<std::pair<std::string, std::string>> expected_hardened{{fingerprint + "/0h", account0_xpub}};
+    BOOST_CHECK(format_xpubs(hardened.front()->GetExtPubKeyOrigins(&cache)) == expected_hardened);
+
+    FlatSigningProvider ranged_hardened_keys;
+    auto ranged_hardened = Parse("wpkh(" + master_key + "/0h/*h)", ranged_hardened_keys, error, /*require_checksum=*/false);
+    BOOST_REQUIRE_MESSAGE(ranged_hardened.size() == 1, error);
+    DescriptorCache ranged_cache;
+    BOOST_REQUIRE(ranged_hardened.front()->Expand(5, ranged_hardened_keys, scripts, expanded, &ranged_cache));
+    CExtKey child5;
+    BOOST_REQUIRE(account0.Derive(child5, 0x80000005));
+    const std::set<std::pair<std::string, std::string>> expected_ranged{{fingerprint + "/0h/5h", EncodeExtPubKey(child5.Neuter())}};
+    BOOST_CHECK(format_xpubs(ranged_hardened.front()->GetExtPubKeyOrigins(&ranged_cache, 5)) == expected_ranged);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

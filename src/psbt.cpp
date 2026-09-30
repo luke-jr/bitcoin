@@ -510,6 +510,19 @@ void RemoveUnnecessaryTransactions(PartiallySignedTransaction& psbtx, const int&
     }
 }
 
+void UpdatePSBTGlobalXpubs(PartiallySignedTransaction& psbtx, const std::map<KeyOriginInfo, std::set<CExtPubKey>>& xpubs)
+{
+    for (const auto& [origin, origin_xpubs] : xpubs) {
+        for (const CExtPubKey& xpub : origin_xpubs) {
+            // Although m_xpubs is keyed by origin, PSBT_GLOBAL_XPUB is keyed by xpub when serialized, so do not add the same xpub under another origin.
+            const auto present{std::any_of(psbtx.m_xpubs.begin(), psbtx.m_xpubs.end(), [&](const auto& entry) {
+                return entry.second.contains(xpub);
+            })};
+            if (!present) psbtx.m_xpubs[origin].insert(xpub);
+        }
+    }
+}
+
 bool FinalizePSBT(PartiallySignedTransaction& psbtx)
 {
     // Finalize input signatures -- in case we have partial signatures that add up to a complete

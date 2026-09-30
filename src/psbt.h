@@ -1241,6 +1241,9 @@ bool SignPSBTInput(const SigningProvider& provider, PartiallySignedTransaction& 
 /**  Reduces the size of the PSBT by dropping unnecessary `non_witness_utxos` (i.e. complete previous transactions) from a psbt when all inputs are segwit v1. */
 void RemoveUnnecessaryTransactions(PartiallySignedTransaction& psbtx, const int& sighash_type);
 
+/** Add global xpubs without introducing conflicting origins for the same xpub. */
+void UpdatePSBTGlobalXpubs(PartiallySignedTransaction& psbtx, const std::map<KeyOriginInfo, std::set<CExtPubKey>>& xpubs);
+
 /** Counts the unsigned inputs of a PSBT. */
 size_t CountPSBTUnsignedInputs(const PartiallySignedTransaction& psbt);
 
