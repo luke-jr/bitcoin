@@ -986,6 +986,29 @@ class RPCOverloadWrapper():
             descriptors = self.descriptors
         return self.__getattr__('createwallet')(wallet_name, disable_private_keys, blank, passphrase, avoid_reuse, descriptors, load_on_startup, external_signer)
 
+    @staticmethod
+    def setup_derivehdkey_emulator(node):
+        emulator_name = "derivehdkey_emulator"
+        node.createwallet(wallet_name=emulator_name, blank=True, descriptors=True)
+        RPCOverloadWrapper._derivehdkey_wallet = node.get_wallet_rpc(emulator_name)
+
+    def derivehdkey(self, path):
+        hdkeys = self.gethdkeys(active_only=True, private=True)
+        assert_equal(len(hdkeys), 1)
+        descriptor = descsum_create(f"wpkh({hdkeys[0]['xprv']}{path[1:]}/0/*)")
+        emulator = self._derivehdkey_wallet
+        assert emulator.importdescriptors([{"desc": descriptor, "timestamp": "now"}])[0]["success"]
+
+        active_descriptor = next(d["desc"] for d in hdkeys[0]["descriptors"] if d["active"])
+        fingerprint = active_descriptor.split("[", 1)[1].split("/", 1)[0]
+        descriptor_prefix = f"wpkh([{fingerprint}/{path[2:]}]"
+        normalized = next(
+            d["desc"] for d in emulator.listdescriptors()["descriptors"]
+            if d["desc"].startswith(descriptor_prefix)
+        )
+        origin, xpub_expr = normalized.split("wpkh(")[1].split(")")[0].split("]")
+        return {"origin": f"{origin}]", "xpub": xpub_expr.split("/")[0]}
+
     def importprivkey(self, privkey, label=None, rescan=None):
         wallet_info = self.getwalletinfo()
         if 'descriptors' not in wallet_info or ('descriptors' in wallet_info and not wallet_info['descriptors']):

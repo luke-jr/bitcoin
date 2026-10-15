@@ -8,6 +8,7 @@ This is meant to be documentation as much as functional tests, so it is kept as 
 """
 
 from test_framework.test_framework import BitcoinTestFramework
+from test_framework.test_node import RPCOverloadWrapper
 from test_framework.util import (
     assert_approx,
     assert_equal,
@@ -77,6 +78,8 @@ class WalletMultisigDescriptorPSBTTest(BitcoinTestFramework):
         self.N = self.num_nodes
         self.name = f"{self.M}_of_{self.N}_multisig"
         self.log.info(f"Testing {self.name}...")
+
+        RPCOverloadWrapper.setup_derivehdkey_emulator(self.nodes[0])
 
         participants = {
             # Every participant generates an xpub. The most straightforward way is to create a new descriptor wallet.
