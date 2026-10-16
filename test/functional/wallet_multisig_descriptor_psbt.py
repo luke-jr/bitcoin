@@ -7,6 +7,9 @@
 This is meant to be documentation as much as functional tests, so it is kept as simple and readable as possible.
 """
 
+from decimal import Decimal
+
+from test_framework.psbt import PSBT
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.test_node import RPCOverloadWrapper
 from test_framework.util import (
@@ -156,6 +159,10 @@ class WalletMultisigDescriptorPSBTTest(BitcoinTestFramework):
 
         deposit_amount = 6.15
         multisig_receiving_address = participants["multisigs"][0].getnewaddress()
+        single_sig_psbt = coordinator_wallet.walletcreatefundedpsbt(inputs=[], outputs={multisig_receiving_address: 1}, feeRate=0.00010)
+        assert_equal(coordinator_wallet.decodepsbt(single_sig_psbt["psbt"])["global_xpubs"], [])
+        single_sig_xpub = coordinator_wallet.walletcreatefundedpsbt(inputs=[], outputs={multisig_receiving_address: 1}, options={"feeRate": 0.00010, "include_xpubs": True})
+        assert_equal(len(coordinator_wallet.decodepsbt(single_sig_xpub["psbt"])["global_xpubs"]), 1)
         self.log.info("Send funds to the resulting multisig receiving address...")
         coordinator_wallet.sendtoaddress(multisig_receiving_address, deposit_amount)
         self.generate(self.nodes[0], 1)
@@ -165,6 +172,22 @@ class WalletMultisigDescriptorPSBTTest(BitcoinTestFramework):
         self.log.info("Send a transaction from the multisig!")
         to = participants["signers"][self.N - 1].getnewaddress()
         value = 1
+        single_utxo = coordinator_wallet.listunspent()[0]
+        multisig_utxo = participants["multisigs"][0].listunspent()[0]
+        mixed_psbt = self.nodes[0].createpsbt(
+            inputs=[{"txid": utxo["txid"], "vout": utxo["vout"]} for utxo in (single_utxo, multisig_utxo)],
+            outputs={to: single_utxo["amount"] + multisig_utxo["amount"] - Decimal("0.001")},
+        )
+        single_processed = coordinator_wallet.walletprocesspsbt(mixed_psbt)
+        decoded_single = coordinator_wallet.decodepsbt(single_processed["psbt"])
+        assert "final_scriptwitness" in decoded_single["inputs"][0]
+        assert "final_scriptwitness" not in decoded_single["inputs"][1]
+        assert_equal(decoded_single["global_xpubs"], [])
+        mixed_no_xpubs = participants["multisigs"][0].walletprocesspsbt(single_processed["psbt"], options={"sign": False, "finalize": False, "include_xpubs": False})
+        assert_equal(participants["multisigs"][0].decodepsbt(mixed_no_xpubs["psbt"])["global_xpubs"], [])
+        mixed_processed = participants["multisigs"][0].walletprocesspsbt(single_processed["psbt"], options={"sign": False, "finalize": False})
+        self._check_global_xpubs(mixed_processed["psbt"], external_xpubs, participants["multisigs"][0])
+
         self.log.info("First, make a sending transaction, created using `walletcreatefundedpsbt` (anyone can initiate this)...")
         psbt = participants["multisigs"][0].walletcreatefundedpsbt(inputs=[], outputs={to: value}, feeRate=0.00010)
 
@@ -176,6 +199,35 @@ class WalletMultisigDescriptorPSBTTest(BitcoinTestFramework):
         self.log.info("A single key wallet has no co-signer to tell apart, so it publishes nothing...")
         single_sig = participants["signers"][0].walletcreatefundedpsbt(inputs=[], outputs={to: value}, feeRate=0.00010)
         assert_equal(participants["signers"][0].decodepsbt(single_sig["psbt"])["global_xpubs"], [])
+
+        self._check_global_xpubs(psbt["psbt"], xpubs, participants["multisigs"][0])
+        no_xpubs = participants["multisigs"][0].walletcreatefundedpsbt(inputs=[], outputs={to: value}, options={"feeRate": 0.00010, "include_xpubs": False})
+        assert_equal(participants["multisigs"][0].decodepsbt(no_xpubs["psbt"])["global_xpubs"], [])
+        no_derivs = participants["multisigs"][0].walletcreatefundedpsbt(inputs=[], outputs={to: value}, feeRate=0.00010, bip32derivs=False)
+        assert_equal(participants["multisigs"][0].decodepsbt(no_derivs["psbt"])["global_xpubs"], [])
+        forced_xpubs = participants["multisigs"][0].walletcreatefundedpsbt(inputs=[], outputs={to: value}, options={"feeRate": 0.00010, "include_xpubs": True}, bip32derivs=False)
+        self._check_global_xpubs(forced_xpubs["psbt"], xpubs, participants["multisigs"][0])
+
+        blank_psbt = PSBT.from_base64(psbt["psbt"])
+        blank_psbt.make_blank()
+        descriptors = [
+            {"desc": participants["multisigs"][0].getdescriptorinfo(f"wsh(sortedmulti({self.M},{','.join(xpubs)}))")["descriptor"], "range": 20}
+            for xpubs in (external_xpubs, internal_xpubs)
+        ]
+        updated = self.nodes[0].utxoupdatepsbt(psbt=blank_psbt.to_base64(), descriptors=descriptors)
+        self._check_global_xpubs(updated, xpubs, participants["multisigs"][0])
+        updated_null_xpubs = self.nodes[0].utxoupdatepsbt(psbt=blank_psbt.to_base64(), descriptors=descriptors, options={"include_xpubs": None})
+        self._check_global_xpubs(updated_null_xpubs, xpubs, participants["multisigs"][0])
+        updated_no_xpubs = self.nodes[0].utxoupdatepsbt(psbt=blank_psbt.to_base64(), descriptors=descriptors, options={"include_xpubs": False})
+        assert_equal(self.nodes[0].decodepsbt(updated_no_xpubs)["global_xpubs"], [])
+        processed = self.nodes[0].descriptorprocesspsbt(psbt=blank_psbt.to_base64(), descriptors=descriptors, bip32derivs=True, finalize=False)
+        self._check_global_xpubs(processed["psbt"], xpubs, participants["multisigs"][0])
+        processed_null_xpubs = self.nodes[0].descriptorprocesspsbt(psbt=blank_psbt.to_base64(), descriptors=descriptors, options={"include_xpubs": None, "finalize": False})
+        self._check_global_xpubs(processed_null_xpubs["psbt"], xpubs, participants["multisigs"][0])
+        processed_no_derivs = self.nodes[0].descriptorprocesspsbt(psbt=blank_psbt.to_base64(), descriptors=descriptors, bip32derivs=False, finalize=False)
+        assert_equal(self.nodes[0].decodepsbt(processed_no_derivs["psbt"])["global_xpubs"], [])
+        processed_forced_xpubs = self.nodes[0].descriptorprocesspsbt(psbt=blank_psbt.to_base64(), descriptors=descriptors, options={"bip32derivs": False, "include_xpubs": True, "finalize": False})
+        self._check_global_xpubs(processed_forced_xpubs["psbt"], xpubs, participants["multisigs"][0])
 
         psbts = []
         self.log.info("Now at least M users check the psbt with decodepsbt and (if OK) signs it with walletprocesspsbt...")
