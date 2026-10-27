@@ -1,10 +1,10 @@
 package=miniupnpc
-$(package)_version=2.3.4_pre20260407
-$(package)_commithash=f83b5e2e21aa8dfa393ff80ea287ac4fca1a4df1
+$(package)_version=2.3.4_pre20260610
+$(package)_commithash=42965d7e763b4f894986dd8feb19db7920ea0766
 $(package)_download_path=https://github.com/miniupnp/miniupnp/archive/
 $(package)_download_file=$($(package)_commithash).tar.gz
 $(package)_file_name=$(package)-$($(package)_version).tar.gz
-$(package)_sha256_hash=89dcf15c4ded25e86ec0600854dcc01aaf791b7747850cb65472142e64b3f925
+$(package)_sha256_hash=97614265b73a0fb53e08620622a2b7207f41724d0cd68cfc40ab3476eb974ff1
 $(package)_patches=dont_leak_info.patch
 $(package)_build_subdir=build
 
