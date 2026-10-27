@@ -199,7 +199,7 @@ option(WITH_CCACHE "Attempt to use ccache for compiling." ON)
 
 option(WITH_MINIUPNPC "Enable UPnP." OFF)
 if(WITH_MINIUPNPC)
-  find_package(MiniUPnPc MODULE REQUIRED)
+  find_package(MiniUPnPc 2.3.4 MODULE REQUIRED)
 endif()
 
 option(WITH_ZMQ "Enable ZMQ notifications." OFF)

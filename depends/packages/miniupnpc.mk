@@ -5,7 +5,7 @@ $(package)_download_path=https://github.com/miniupnp/miniupnp/archive/
 $(package)_download_file=$($(package)_commithash).tar.gz
 $(package)_file_name=$(package)-$($(package)_version).tar.gz
 $(package)_sha256_hash=97614265b73a0fb53e08620622a2b7207f41724d0cd68cfc40ab3476eb974ff1
-$(package)_patches=dont_leak_info.patch
+$(package)_patches=dont_leak_info.patch mark_patched_version.patch
 $(package)_build_subdir=build
 
 define $(package)_set_vars
@@ -22,7 +22,8 @@ define $(package)_extract_cmds
 endef
 
 define $(package)_preprocess_cmds
-  patch -p1 < $($(package)_patch_dir)/dont_leak_info.patch
+  patch -p1 < $($(package)_patch_dir)/dont_leak_info.patch && \
+  patch -p1 < $($(package)_patch_dir)/mark_patched_version.patch
 endef
 
 define $(package)_config_cmds

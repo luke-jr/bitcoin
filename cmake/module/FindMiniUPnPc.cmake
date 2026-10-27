@@ -14,13 +14,16 @@ find_path(MiniUPnPc_INCLUDE_DIR
 
 if(MiniUPnPc_INCLUDE_DIR)
   file(
-    STRINGS "${MiniUPnPc_INCLUDE_DIR}/miniupnpc/miniupnpc.h" version_strings
+    STRINGS "${MiniUPnPc_INCLUDE_DIR}/miniupnpc/miniupnpc.h" api_version_string
     REGEX "^#define[\t ]+MINIUPNPC_API_VERSION[\t ]+[0-9]+"
   )
-  string(REGEX REPLACE "^#define[\t ]+MINIUPNPC_API_VERSION[\t ]+([0-9]+)" "\\1" MiniUPnPc_API_VERSION "${version_strings}")
+  string(REGEX REPLACE "^#define[\t ]+MINIUPNPC_API_VERSION[\t ]+([0-9]+)" "\\1" MiniUPnPc_API_VERSION "${api_version_string}")
+  file(
+    STRINGS "${MiniUPnPc_INCLUDE_DIR}/miniupnpc/miniupnpc.h" library_version_string
+    REGEX "^#define[\t ]+MINIUPNPC_VERSION[\t ]+\"[0-9.]+\""
+  )
+  string(REGEX REPLACE "^#define[\t ]+MINIUPNPC_VERSION[\t ]+\"([0-9.]+)\"" "\\1" MiniUPnPc_VERSION "${library_version_string}")
 
-  # The minimum supported miniUPnPc API version is set to 17. This excludes
-  # versions with known vulnerabilities.
   if(MiniUPnPc_API_VERSION GREATER_EQUAL 17)
     set(MiniUPnPc_API_VERSION_OK TRUE)
   endif()
@@ -47,7 +50,8 @@ endif()
 
 include(FindPackageHandleStandardArgs)
 find_package_handle_standard_args(MiniUPnPc
-  REQUIRED_VARS ${MiniUPnPc_required} MiniUPnPc_INCLUDE_DIR MiniUPnPc_API_VERSION_OK
+  REQUIRED_VARS ${MiniUPnPc_required} MiniUPnPc_INCLUDE_DIR MiniUPnPc_API_VERSION_OK MiniUPnPc_VERSION
+  VERSION_VAR MiniUPnPc_VERSION
 )
 
 if(MiniUPnPc_FOUND AND NOT TARGET MiniUPnPc::MiniUPnPc)

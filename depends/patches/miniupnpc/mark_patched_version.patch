@@ -1,0 +1,29 @@
+The bundled snapshot includes security fixes added after MiniUPnPc 2.3.3.
+Mark it as the next version so the build can reject vulnerable system copies.
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 5ca0348..504af29 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1,7 +1,7 @@
+ cmake_minimum_required(VERSION 3.14 FATAL_ERROR)
+ 
+ project (miniupnpc
+-         VERSION 2.3.3
++         VERSION 2.3.4
+          DESCRIPTION "UPnP IGD client lightweight library"
+          HOMEPAGE_URL https://miniupnp.tuxfamily.org/
+          LANGUAGES C)
+diff --git a/include/miniupnpc.h b/include/miniupnpc.h
+index 05f29a4..284752e 100644
+--- a/include/miniupnpc.h
++++ b/include/miniupnpc.h
+@@ -39,7 +39,7 @@
+ #define UPNPDISCOVER_MEMORY_ERROR (-102)
+ 
+ /*! \brief software version */
+-#define MINIUPNPC_VERSION	"2.3.3"
++#define MINIUPNPC_VERSION	"2.3.4"
+ /*! \brief C API version */
+ #define MINIUPNPC_API_VERSION	21
+ 
