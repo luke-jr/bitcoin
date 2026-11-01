@@ -3,6 +3,8 @@
 # Distributed under the MIT software license, see the accompanying
 # file COPYING or https://www.opensource.org/licenses/mit-license.php.
 
+import shutil
+
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import (
     assert_equal,
@@ -22,23 +24,27 @@ class WalletChainReprocess(BitcoinTestFramework):
         self.skip_if_no_wallet()
 
     def test_process_all_blocks_after_unclean(self):
-        self.log.info("Testing that all blocks are reprocessed by the wallet after an unclean shutdown")
+        self.log.info("Testing sequential wallet recovery after an unclean shutdown with lost chain data")
         self.nodes[0].createwallet("target")
         wallet = self.nodes[0].get_wallet_rpc("target")
 
-        # Mine 1 block to the wallet, 100 to somewhere else and flush the chainstate with a restart
+        # Mine a mature coinbase and save a consistent, older chain state.
         self.generatetoaddress(self.nodes[0], 1, wallet.getnewaddress(), sync_fun=self.no_op)
         self.generate(self.nodes[0], 101, sync_fun=self.no_op)
-        self.restart_node(0)
+        checkpoint_height = self.nodes[0].getblockcount()
+        checkpoint_tip = self.nodes[0].getbestblockhash()
+        self.stop_node(0)
+        checkpoint_path = self.nodes[0].datadir_path / "chain_checkpoint"
+        checkpoint_path.mkdir()
+        for directory in ("blocks", "chainstate"):
+            shutil.copytree(self.nodes[0].chain_path / directory, checkpoint_path / directory)
+        self.start_node(0)
         self.connect_nodes(0, 1)
         self.nodes[0].loadwallet("target")
         wallet = self.nodes[0].get_wallet_rpc("target")
 
-        # In order to ensure that wallet transaction states match the chain, we want to mine
-        # enough blocks such that the chainstate will still be moving forward while the
-        # wallet is loading. 100 blocks should be sufficient.
-        # A transaction is included in each block that is a child of a transaction in the
-        # previous block so that every block has a wallet transaction.
+        # Mine a chain of wallet transactions. wallet_tests/LoadWalletChainAdvance covers
+        # the separate race where the chain advances while the wallet is loading.
         txids = []
         for _ in range(0, 100):
             res = wallet.sendall([wallet.getnewaddress()])
@@ -46,25 +52,35 @@ class WalletChainReprocess(BitcoinTestFramework):
             txids.append(res["txid"])
             self.generate(self.nodes[0], 1, sync_fun=self.no_op)
 
-        # Sync nodes, kill node 0, and restart
+        # Restore the older chain checkpoint to model lost data; keep the newer wallet database.
         self.sync_all()
         tip_height = self.nodes[0].getblockchaininfo()["blocks"]
         wallet_height = wallet.getwalletinfo()["lastprocessedblock"]["height"]
         assert_equal(tip_height, wallet_height)
+        assert_equal(tip_height, checkpoint_height + len(txids))
         wallet.unloadwallet()
         self.nodes[0].kill_process()
+        for directory in ("blocks", "chainstate"):
+            shutil.rmtree(self.nodes[0].chain_path / directory)
+            shutil.copytree(checkpoint_path / directory, self.nodes[0].chain_path / directory)
         self.start_node(0)
+        self.nodes[0].setnetworkactive(False)
         restart_tip_height = self.nodes[0].getblockchaininfo()["blocks"]
-        assert_greater_than(tip_height, restart_tip_height)
-        assert_greater_than(wallet_height, restart_tip_height)
+        assert_equal(restart_tip_height, checkpoint_height)
+        assert_equal(self.nodes[0].getbestblockhash(), checkpoint_tip)
+        assert_equal(self.nodes[0].getpeerinfo(), [])
 
         self.nodes[0].loadwallet("target")
         wallet = self.nodes[0].get_wallet_rpc("target")
-        assert_greater_than(wallet_height, wallet.getwalletinfo()["lastprocessedblock"]["height"])
+        assert_equal(self.nodes[0].getblockcount(), restart_tip_height)
+        assert_equal(wallet.getwalletinfo()["lastprocessedblock"]["height"], restart_tip_height)
+        assert_equal(wallet.gettransaction(txids[-1])["confirmations"], 0)
 
-        # Wait for node0 to be synced
+        # Reconnect only after the wallet is loaded, then replay the missing blocks.
+        self.nodes[0].setnetworkactive(True)
         self.connect_nodes(0, 1)
         self.sync_all()
+        assert_equal(self.nodes[0].getblockcount(), tip_height)
         assert_equal(wallet.getwalletinfo()["lastprocessedblock"]["height"], self.nodes[0].getblockcount())
 
         # Check every transaction is confirmed
