@@ -1021,6 +1021,47 @@ BOOST_FIXTURE_TEST_CASE(CreateWallet, TestChain100Setup)
     TestUnloadWallet(std::move(wallet));
 }
 
+//! Check that a transaction whose block becomes active after the wallet's
+//! transactions are loaded, but before chain notifications are attached, is
+//! still marked confirmed.
+BOOST_FIXTURE_TEST_CASE(LoadWalletChainAdvance, TestChain100Setup)
+{
+    m_args.ForceSetArg("-unsafesqlitesync", "1");
+    WalletContext context;
+    context.args = &m_args;
+    context.chain = m_node.chain.get();
+    auto wallet = TestLoadWallet(context);
+    CKey key = GenerateRandomKey();
+    AddKey(*wallet, key);
+
+    auto block_tx = TestSimpleSpend(*m_coinbase_txns[0], 0, coinbaseKey, GetScriptForRawPubKey(key.GetPubKey()));
+    CreateAndProcessBlock({block_tx}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
+    m_node.validation_signals->SyncWithValidationInterfaceQueue();
+    {
+        LOCK(wallet->cs_wallet);
+        BOOST_CHECK(wallet->GetWalletTx(block_tx.GetHash())->isConfirmed());
+    }
+    TestUnloadWallet(std::move(wallet));
+
+    // Make the block confirming block_tx look not yet connected while the
+    // wallet's transactions are loaded, then connect it before AttachChain,
+    // as if the node was catching up after an unclean shutdown.
+    CBlockIndex* tip = WITH_LOCK(cs_main, return m_node.chainman->ActiveChain().Tip());
+    WITH_LOCK(cs_main, m_node.chainman->ActiveChain().SetTip(*tip->pprev));
+    DebugLogHelper reconnect("[default wallet] Wallet completed loading", [&](const std::string* s) {
+        if (s) WITH_LOCK(cs_main, m_node.chainman->ActiveChain().SetTip(*tip));
+        return true;
+    });
+
+    wallet = TestLoadWallet(context);
+    BOOST_CHECK_EQUAL(WITH_LOCK(cs_main, return m_node.chainman->ActiveChain().Tip()), tip);
+    {
+        LOCK(wallet->cs_wallet);
+        BOOST_CHECK(wallet->GetWalletTx(block_tx.GetHash())->isConfirmed());
+    }
+    TestUnloadWallet(std::move(wallet));
+}
+
 BOOST_FIXTURE_TEST_CASE(CreateWalletWithoutChain, BasicTestingSetup)
 {
     WalletContext context;
