@@ -342,7 +342,8 @@ bool BlockManager::DoPruneLocksForbidPruning(const CBlockFileInfo& block_file_in
         const uint64_t lock_height{(prune_lock.second.height_first <= PRUNE_LOCK_BUFFER + 1) ? 1 : (prune_lock.second.height_first - PRUNE_LOCK_BUFFER - 1)};
         const uint64_t lock_height_last{SaturatingAdd(prune_lock.second.height_last, (uint64_t)PRUNE_LOCK_BUFFER)};
         if (block_file_info.nHeightFirst > lock_height_last) continue;
-        if (block_file_info.nHeightLast <= lock_height) continue;
+        // The saturated buffer must not exclude blocks in the locked range.
+        if (block_file_info.nHeightLast <= lock_height && block_file_info.nHeightLast < prune_lock.second.height_first) continue;
         // TODO: Check each block within the file against the prune_lock range
 
         LogDebug(BCLog::PRUNE, "%s limited pruning to height %d\n", prune_lock.first, lock_height);
