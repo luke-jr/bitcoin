@@ -81,7 +81,9 @@ class PruneTest(BitcoinTestFramework):
         self.extra_args = [
             self.full_node_default_args,
             self.full_node_default_args,
-            ["-maxreceivebuffer=20000", "-prune=550"],
+            # -refetchblocks=0: this test asserts stock pruned-block errors and
+            # re-download-on-reorg behaviour, which transparent re-fetch would mask.
+            ["-maxreceivebuffer=20000", "-prune=550", "-refetchblocks=0"],
             ["-maxreceivebuffer=20000"],
             ["-maxreceivebuffer=20000"],
             ["-prune=550", "-blockfilterindex=1"],

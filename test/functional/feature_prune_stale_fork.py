@@ -28,7 +28,7 @@ class FeaturePruneStaleForkTest(BitcoinTestFramework):
         self.log.info("Advance and prune so the stale-fork child's block data is removed from disk")
         self.generate(node, 500)
         node.pruneblockchain(node.getblockcount() - 100)
-        assert_raises_rpc_error(-1, "Block not available (pruned data)", node.getblock, side_child.hash)
+        assert_raises_rpc_error(-1, "Block not available (pruned data)", node.getblock, side_child.hash, 1, {"refetch_blocks": False})
 
         self.log.info("Restart and mine; node must reload cleanly after the stale-fork child was pruned")
         self.restart_node(0)

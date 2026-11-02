@@ -72,7 +72,7 @@ class MiningTest(BitcoinTestFramework):
         self.extra_args = [
             [],
             [],
-            ["-fastprune", "-prune=1"]
+            ["-fastprune", "-prune=1", "-refetchblocks=0"]
         ]
         self.setup_clean_chain = True
         self.supports_cli = False

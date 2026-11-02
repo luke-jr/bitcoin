@@ -44,6 +44,7 @@
 #include <txorphanage.h>
 #include <txrequest.h>
 #include <util/check.h>
+#include <util/signalinterrupt.h>
 #include <util/strencodings.h>
 #include <util/time.h>
 #include <util/trace.h>
@@ -531,6 +532,13 @@ public:
     int GetNumberOfPeersWithValidatedDownloads() const override EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
 private:
+    struct BlockRefetchRequest {
+        std::set<NodeId> tried;
+        SteadyClock::time_point retry{};
+        std::optional<NodeId> peer;
+    };
+    NodeId BlockRefetchPeer(const std::set<NodeId>& tried, bool include_busy = false) EXCLUSIVE_LOCKS_REQUIRED(cs_main, !m_peer_mutex);
+    void RequestBlockRefetch(const CBlockIndex& block, BlockRefetchRequest& request) EXCLUSIVE_LOCKS_REQUIRED(cs_main, !m_peer_mutex);
     /** Consider evicting an outbound peer based on the amount of time they've been behind our tip */
     void ConsiderEviction(CNode& pto, Peer& peer, std::chrono::seconds time_in_seconds) EXCLUSIVE_LOCKS_REQUIRED(cs_main, g_msgproc_mutex);
 
@@ -1954,10 +1962,117 @@ std::optional<std::string> PeerManager::FetchBlock(NodeId peer_id, const CBlockI
     return FetchBlock(peer_id, hash, &block_index);
 }
 
+/** How long EnsureBlockData() waits for any single peer to deliver. */
+static constexpr auto BLOCK_REFETCH_PEER_TIMEOUT{10s};
+/** Poll interval while waiting for a re-fetched block to be stored. */
+static constexpr auto BLOCK_REFETCH_POLL_INTERVAL{50ms};
+
+static std::unique_ptr<interfaces::Handler> MakeRefetchPruneLock(ChainstateManager& chainman, const CBlockIndex& block)
+{
+    static std::atomic<uint64_t> next_id{0};
+    const std::string name{"refetch-" + util::ToString(next_id++)};
+    node::PruneLockInfo lock_info;
+    lock_info.desc = "Block refetch in progress";
+    lock_info.height_first = block.nHeight;
+    lock_info.height_last = block.nHeight;
+    lock_info.temporary = true;
+    {
+        LOCK(cs_main);
+        if (!chainman.m_blockman.UpdatePruneLock(name, lock_info)) return {};
+    }
+    return interfaces::MakeCleanupHandler([&chainman, name] {
+        LOCK(cs_main);
+        chainman.m_blockman.DeletePruneLock(name);
+    });
+}
+
+NodeId PeerManagerImpl::BlockRefetchPeer(const std::set<NodeId>& tried, bool include_busy)
+{
+    AssertLockHeld(cs_main);
+    NodeId candidate{-1};
+    int candidate_score{-1};
+    m_connman.ForEachNode([&](CNode* pnode) {
+        const NodeId id{pnode->GetId()};
+        if (tried.count(id) || !pnode->fSuccessfullyConnected || pnode->fDisconnect) return;
+        const PeerRef peer{GetPeerRef(id)};
+        if (!peer || !CanServeBlocks(*peer) || !CanServeWitnesses(*peer)) return;
+        if ((peer->m_their_services & NODE_NETWORK) != NODE_NETWORK) return;
+        const auto* state{State(id)};
+        if (!state || (!include_busy && state->vBlocksInFlight.size() >= MAX_BLOCKS_IN_TRANSIT_PER_PEER)) return;
+        const int score{pnode->IsInboundConn() ? 0 : 1};
+        if (score > candidate_score) {
+            candidate = id;
+            candidate_score = score;
+        }
+    });
+    return candidate;
+}
+
+void PeerManagerImpl::RequestBlockRefetch(const CBlockIndex& block, BlockRefetchRequest& request)
+{
+    AssertLockHeld(cs_main);
+    const auto now{std::chrono::steady_clock::now()};
+    const uint256& hash{block.GetBlockHash()};
+    // Keep waiting unless the peer timed out or no longer has the request (e.g. it disconnected).
+    if (request.peer && now < request.retry && IsBlockRequestedFromPeer(hash, *request.peer)) return;
+    if (request.peer) {
+        RemoveBlockRequest(hash, *request.peer);
+        request.peer.reset();
+    }
+    // Share existing downloads instead of stealing their in-flight state.
+    if (IsBlockRequested(hash)) return;
+    const NodeId candidate{BlockRefetchPeer(request.tried)};
+    if (candidate == -1) {
+        if (BlockRefetchPeer(request.tried, /*include_busy=*/true) == -1) request.tried.clear();
+        return;
+    }
+    request.tried.insert(candidate);
+    if (const auto err{FetchBlock(candidate, hash, &block)}) {
+        LogDebug(BCLog::NET, "Cannot re-fetch block %s from peer=%d: %s\n", hash.ToString(), candidate, *err);
+        RemoveBlockRequest(hash, candidate);
+        return;
+    }
+    request.retry = now + BLOCK_REFETCH_PEER_TIMEOUT;
+    request.peer = candidate;
+}
+
 bool PeerManagerImpl::EnsureBlockData(const CBlockIndex& block_index, const interfaces::BlockRefetchOptions& options, std::unique_ptr<interfaces::Handler>& prune_lock)
 {
     AssertLockNotHeld(cs_main);
-    return WITH_LOCK(cs_main, return (block_index.nStatus & BLOCK_HAVE_DATA) != 0);
+    auto previous_prune_lock{std::move(prune_lock)};
+    if (options.enabled) {
+        prune_lock = MakeRefetchPruneLock(m_chainman, block_index);
+        if (!prune_lock) return false;
+    }
+    previous_prune_lock.reset();
+
+    if (WITH_LOCK(cs_main, return (block_index.nStatus & BLOCK_HAVE_DATA) != 0)) return true;
+    if (!options.enabled) return false;
+
+    const uint256& hash{block_index.GetBlockHash()};
+    BlockRefetchRequest request;
+    const auto cleanup{interfaces::MakeCleanupHandler([this, &hash, &request] {
+        LOCK(cs_main);
+        if (request.peer) RemoveBlockRequest(hash, *request.peer);
+    })};
+
+    while (!m_chainman.m_interrupt) {
+        {
+            LOCK(cs_main);
+            if (block_index.nStatus & BLOCK_HAVE_DATA) {
+                if (request.peer) LogDebug(BCLog::NET, "Re-fetched block %s from peer=%d\n", hash.ToString(), *request.peer);
+                return true;
+            }
+            if (!m_chainman.m_blockman.LoadingBlocks()) {
+                if (!block_index.IsValid(BLOCK_VALID_TREE)) break;
+                RequestBlockRefetch(block_index, request);
+            }
+        }
+        UninterruptibleSleep(BLOCK_REFETCH_POLL_INTERVAL);
+    }
+    LogDebug(BCLog::NET, "Block refetch incomplete for %s\n", hash.ToString());
+    prune_lock.reset();
+    return false;
 }
 
 std::unique_ptr<PeerManager> PeerManager::make(CConnman& connman, AddrMan& addrman,

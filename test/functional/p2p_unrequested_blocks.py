@@ -67,7 +67,7 @@ class AcceptBlockTest(BitcoinTestFramework):
     def set_test_params(self):
         self.setup_clean_chain = True
         self.num_nodes = 2
-        self.extra_args = [[], ["-minimumchainwork=0x10"]]
+        self.extra_args = [["-refetchblocks=0"], ["-minimumchainwork=0x10"]]
 
     def setup_network(self):
         self.setup_nodes()
