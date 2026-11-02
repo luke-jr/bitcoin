@@ -11,6 +11,9 @@ completes normally.
 """
 
 from concurrent.futures import ThreadPoolExecutor
+import http.client
+import json
+import urllib.parse
 
 from test_framework.blocktools import create_block, create_coinbase
 from test_framework.messages import (
@@ -29,6 +32,8 @@ from test_framework.util import (
     assert_equal,
     assert_raises_rpc_error,
     get_rpc_proxy,
+    reset_http_connection,
+    str_to_b64str,
 )
 from test_framework.wallet import MiniWallet
 
@@ -80,6 +85,7 @@ class BlockRefetchTest(BitcoinTestFramework):
 
         self.test_getblock()
         self.test_timeout()
+        self.test_client_disconnect()
         self.test_genesis()
         self.test_getrawtransaction()
         self.test_disabled()
@@ -130,6 +136,26 @@ class BlockRefetchTest(BitcoinTestFramework):
             self.wait_until(lambda: self.active_getblock(node0), timeout=5)
             self.connect_nodes(0, 1)
             assert_equal(fetch.result(timeout=15), node1.getblock(bh_timeout, 0))
+
+    def test_client_disconnect(self):
+        node0, node1 = self.nodes
+        self.log.info("Closing or resetting an HTTP connection cancels its pending block fetch")
+        bh_pending = node1.getblockhash(self.funding_height + 14)
+        url = urllib.parse.urlparse(node0.url)
+        authpair = f'{url.username}:{url.password}'
+        self.disconnect_nodes(0, 1)
+        for reset in (False, True):
+            conn = http.client.HTTPConnection(url.hostname, url.port)
+            conn.request('POST', '/', json.dumps({"method": "getblock", "params": [bh_pending, 0]}),
+                         {"Authorization": f"Basic {str_to_b64str(authpair)}"})
+            self.wait_until(lambda: self.active_getblock(node0), timeout=5)
+            if reset:
+                reset_http_connection(conn)
+            else:
+                conn.close()
+            self.wait_until(lambda: not self.active_getblock(node0), timeout=5)
+        assert_equal(self.refetch_prune_locks(node0), [])
+        self.connect_nodes(0, 1)
 
     def test_genesis(self):
         node0, node1 = self.nodes
