@@ -74,6 +74,7 @@ UniValue CreateUTXOSnapshot(
 std::optional<int> GetPruneHeight(const node::BlockManager& blockman, const CChain& chain) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 void CheckBlockDataAvailability(node::BlockManager& blockman, const CBlockIndex& blockindex, bool check_for_undo) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 //! Best effort: fetch missing block data and hold a temporary prune lock through the caller's read.
+bool MaybeRefetchBlockData(const std::any& context, const CBlockIndex& blockindex, const interfaces::BlockRefetchOptions& options, std::unique_ptr<interfaces::Handler>& prune_lock);
 bool MaybeRefetchBlockData(const std::any& context, const uint256& hash, const interfaces::BlockRefetchOptions& options, std::unique_ptr<interfaces::Handler>& prune_lock);
 
 #endif // BITCOIN_RPC_BLOCKCHAIN_H

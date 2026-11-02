@@ -890,16 +890,22 @@ static RPCHelpMan getblockheader()
     };
 }
 
+bool MaybeRefetchBlockData(const std::any& context, const CBlockIndex& blockindex, const interfaces::BlockRefetchOptions& options, std::unique_ptr<interfaces::Handler>& prune_lock)
+{
+    NodeContext* node{util::AnyPtr<NodeContext>(context)};
+    if (!options.enabled || !node || !node->peerman) {
+        return WITH_LOCK(::cs_main, return (blockindex.nStatus & BLOCK_HAVE_DATA) != 0);
+    }
+    return node->peerman->EnsureBlockData(blockindex, options, prune_lock);
+}
+
 bool MaybeRefetchBlockData(const std::any& context, const uint256& hash, const interfaces::BlockRefetchOptions& options, std::unique_ptr<interfaces::Handler>& prune_lock)
 {
     NodeContext* node{util::AnyPtr<NodeContext>(context)};
     if (!node || !node->chainman) return false;
     const CBlockIndex* blockindex{WITH_LOCK(::cs_main, return node->chainman->m_blockman.LookupBlockIndex(hash))};
     if (!blockindex) return false;
-    if (!options.enabled || !node->peerman) {
-        return WITH_LOCK(::cs_main, return (blockindex->nStatus & BLOCK_HAVE_DATA) != 0);
-    }
-    return node->peerman->EnsureBlockData(*blockindex, options, prune_lock);
+    return MaybeRefetchBlockData(context, *blockindex, options, prune_lock);
 }
 
 void CheckBlockDataAvailability(BlockManager& blockman, const CBlockIndex& blockindex, bool check_for_undo)
