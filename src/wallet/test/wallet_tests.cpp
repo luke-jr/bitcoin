@@ -234,6 +234,48 @@ BOOST_FIXTURE_TEST_CASE(rescan_from_time_shutdown, TestChain100Setup)
     BOOST_REQUIRE(m_node.shutdown_signal->reset());
 }
 
+BOOST_FIXTURE_TEST_CASE(rescan_interrupted_by_unload, TestChain100Setup)
+{
+    WalletContext context;
+    context.chain = m_node.chain.get();
+    auto wallet = std::make_shared<CWallet>(m_node.chain.get(), "", CreateMockableWalletDatabase());
+    {
+        LOCK(wallet->cs_wallet);
+        LOCK(cs_main);
+        wallet->SetLastBlockProcessed(m_node.chainman->ActiveChain().Height(), m_node.chainman->ActiveChain().Tip()->GetBlockHash());
+    }
+    BOOST_REQUIRE(AddWallet(context, wallet));
+    WalletRescanReserver reserver(*wallet);
+    BOOST_REQUIRE(reserver.reserve());
+
+    // Unload the wallet while the rescan is in progress
+    std::promise<void> entered;
+    std::promise<void> resume;
+    auto entered_future = entered.get_future();
+    auto resume_future = resume.get_future();
+    interfaces::BlockRefetchOptions options;
+    options.interrupt = [&, first = true]() mutable {
+        if (first) {
+            first = false;
+            entered.set_value();
+            resume_future.wait();
+        }
+        return false;
+    };
+    auto scan = std::async(std::launch::async, [&] {
+        return wallet->RescanFromTime(/*startTime=*/1, reserver, /*update=*/true, &options);
+    });
+    if (entered_future.wait_for(5s) != std::future_status::ready) {
+        resume.set_value();
+        BOOST_FAIL("Rescan did not start");
+        return;
+    }
+    const bool removed = RemoveWallet(context, wallet, /*load_on_start=*/std::nullopt);
+    resume.set_value();
+    BOOST_CHECK(removed);
+    BOOST_CHECK(!scan.get());
+}
+
 BOOST_FIXTURE_TEST_CASE(importmulti_rescan, TestChain100Setup)
 {
     // Cap last block file size, and mine new block in a new block file.
