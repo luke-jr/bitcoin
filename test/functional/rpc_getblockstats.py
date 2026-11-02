@@ -164,8 +164,8 @@ class GetblockstatsTest(BitcoinTestFramework):
                                 hash_or_height='000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f')
 
         # Invalid number of args
-        assert_raises_rpc_error(-1, 'getblockstats hash_or_height ( stats )', self.nodes[0].getblockstats, '00', 1, 2)
-        assert_raises_rpc_error(-1, 'getblockstats hash_or_height ( stats )', self.nodes[0].getblockstats)
+        assert_raises_rpc_error(-1, 'getblockstats hash_or_height ( stats {"refetch_blocks":bool,"refetch_timeout":n,...} )', self.nodes[0].getblockstats, '00', [], {}, 2)
+        assert_raises_rpc_error(-1, 'getblockstats hash_or_height ( stats {"refetch_blocks":bool,"refetch_timeout":n,...} )', self.nodes[0].getblockstats)
 
         self.log.info('Test block height 0')
         genesis_stats = self.nodes[0].getblockstats(0)

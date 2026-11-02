@@ -441,7 +441,7 @@ BOOST_AUTO_TEST_CASE(rpc_convert_values_generatetoaddress)
 
 BOOST_AUTO_TEST_CASE(rpc_convert_named_refetch_options)
 {
-    for (const auto* method : {"getblock", "getrawtransaction", "gettxoutproof"}) {
+    for (const auto* method : {"getblock", "getblockstats", "getrawtransaction", "gettxoutproof"}) {
         const UniValue values{RPCConvertNamedValues(method, {"refetch_blocks=false", "refetch_timeout=123"})};
         BOOST_CHECK(values["refetch_blocks"].isBool());
         BOOST_CHECK(!values["refetch_blocks"].get_bool());

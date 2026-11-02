@@ -2502,7 +2502,7 @@ static RPCHelpMan getblockstats()
 {
     return RPCHelpMan{"getblockstats",
                 "\nCompute per block statistics for a given window. All amounts are in satoshis.\n"
-                "It won't work for some heights with pruning.\n",
+                "It won't work for some heights with pruning. Block refetching is disabled by default for this RPC.\n",
                 {
                     {"hash_or_height", RPCArg::Type::NUM, RPCArg::Optional::NO, "The block hash or height of the target block",
                      RPCArgOptions{
@@ -2515,6 +2515,11 @@ static RPCHelpMan getblockstats()
                             {"time", RPCArg::Type::STR, RPCArg::Optional::OMITTED, "Selected statistic"},
                         },
                         RPCArgOptions{.oneline_description="stats"}},
+                    {"options", RPCArg::Type::OBJ_NAMED_PARAMS, RPCArg::Optional::OMITTED, "",
+                        {
+                            {"refetch_blocks", RPCArg::Type::BOOL, RPCArg::Optional::OMITTED, "Whether to fetch missing block data from peers (default: disabled)"},
+                            {"refetch_timeout", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "Maximum time in milliseconds to wait for block data. 0 or omitted means no timeout."},
+                        }},
                 },
                 RPCResult{
             RPCResult::Type::OBJ, "", "",
@@ -2567,6 +2572,8 @@ static RPCHelpMan getblockstats()
         [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
 {
     ChainstateManager& chainman = EnsureAnyChainman(request.context);
+    const auto refetch_options{GetBlockRefetchOptions(request.context, request.params[2], /*method_default=*/false, request.client_disconnected)};
+    std::unique_ptr<interfaces::Handler> prune_lock;
     const CBlockIndex& pindex{*CHECK_NONFATAL(ParseHashOrHeight(request.params[0], chainman))};
 
     std::set<std::string> stats;
@@ -2590,6 +2597,10 @@ static RPCHelpMan getblockstats()
     const bool do_calculate_weight = do_all || SetHasKeys(stats, "total_weight", "avgfeerate", "swtotal_weight", "avgfeerate", "feerate_percentiles", "minfeerate", "maxfeerate");
     const bool do_calculate_sw = do_all || SetHasKeys(stats, "swtxs", "swtotal_size", "swtotal_weight");
 
+    // Undo data cannot be re-fetched, so only fetch the block if it will be usable.
+    if (!loop_inputs || WITH_LOCK(cs_main, return (pindex.nStatus & BLOCK_HAVE_UNDO) != 0)) {
+        MaybeRefetchBlockData(request.context, pindex, refetch_options, prune_lock);
+    }
     const CBlock block{GetBlockChecked(chainman.m_blockman, pindex)};
     const CBlockUndo blockUndo{loop_inputs ? GetUndoChecked(chainman.m_blockman, pindex) : CBlockUndo{}};
 
