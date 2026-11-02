@@ -1011,6 +1011,10 @@ static RPCHelpMan getblock()
                     {"blockhash", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The block hash"},
                     {"verbosity|verbose", RPCArg::Type::NUM, RPCArg::Default{1}, "0 for hex-encoded data, 1 for a JSON object, 2 for JSON object with transaction data, and 3 for JSON object with transaction data including prevout information for inputs",
                      RPCArgOptions{.skip_type_check = true}},
+                    {"options", RPCArg::Type::OBJ_NAMED_PARAMS, RPCArg::Optional::OMITTED, "",
+                        {
+                            {"refetch_blocks", RPCArg::Type::BOOL, RPCArg::Optional::OMITTED, "Whether to fetch missing block data from peers (default: enabled)"},
+                        }},
                 },
                 {
                     RPCResult{"for verbosity = 0",
@@ -1086,6 +1090,10 @@ static RPCHelpMan getblock()
     uint256 hash(ParseHashV(request.params[0], "blockhash"));
 
     int verbosity{ParseVerbosity(request.params[1], /*default_verbosity=*/1, /*allow_bool=*/true)};
+
+    const auto refetch_options{GetBlockRefetchOptions(request.context, request.params[2], /*method_default=*/true)};
+    std::unique_ptr<interfaces::Handler> prune_lock;
+    MaybeRefetchBlockData(request.context, hash, refetch_options, prune_lock);
 
     const CBlockIndex* pblockindex;
     const CBlockIndex* tip;

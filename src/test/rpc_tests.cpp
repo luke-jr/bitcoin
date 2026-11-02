@@ -439,6 +439,15 @@ BOOST_AUTO_TEST_CASE(rpc_convert_values_generatetoaddress)
     BOOST_CHECK_EQUAL(result[2].getInt<int>(), 9);
 }
 
+BOOST_AUTO_TEST_CASE(rpc_convert_named_refetch_options)
+{
+    for (const auto* method : {"getblock"}) {
+        const UniValue values{RPCConvertNamedValues(method, {"refetch_blocks=false"})};
+        BOOST_CHECK(values["refetch_blocks"].isBool());
+        BOOST_CHECK(!values["refetch_blocks"].get_bool());
+    }
+}
+
 BOOST_AUTO_TEST_CASE(rpc_getblockstats_calculate_percentiles_by_weight)
 {
     int64_t total_weight = 200;

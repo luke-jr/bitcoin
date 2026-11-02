@@ -128,6 +128,8 @@ static const CRPCConvertParam vRPCConvertParams[] =
     { "listunspent", 4, "include_immature_coinbase" },
     { "getblock", 1, "verbosity" },
     { "getblock", 1, "verbose" },
+    { "getblock", 2, "options" },
+    { "getblock", 2, "refetch_blocks" },
     { "getblockheader", 1, "verbose" },
     { "getblocklocations", 1, "nblocks" },
     { "getchaintxstats", 0, "nblocks" },
