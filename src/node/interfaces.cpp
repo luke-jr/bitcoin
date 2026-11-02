@@ -832,6 +832,24 @@ public:
         LOCK(chainman().GetMutex());
         return GetPruneHeight(chainman().m_blockman, chainman().ActiveChain());
     }
+    bool blockDataRefetchable(bool default_value) override
+    {
+        return m_node.peerman && (m_node.args ? m_node.args->GetBoolArg("-refetchblocks").value_or(default_value) : default_value);
+    }
+    bool fetchBlocks(const std::vector<uint256>& hashes, const interfaces::BlockRefetchOptions& options, std::unique_ptr<Handler>& prune_lock) override
+    {
+        if (!m_node.peerman) return false;
+        std::vector<const CBlockIndex*> blocks;
+        {
+            LOCK(cs_main);
+            for (const auto& hash : hashes) {
+                const auto* index{chainman().m_blockman.LookupBlockIndex(hash)};
+                if (!index) return false;
+                blocks.push_back(index);
+            }
+        }
+        return m_node.peerman->EnsureBlockData(blocks, options, prune_lock);
+    }
     bool isReadyToBroadcast() override { return !chainman().m_blockman.LoadingBlocks() && !isInitialBlockDownload(); }
     bool isInitialBlockDownload() override
     {

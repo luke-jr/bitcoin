@@ -313,6 +313,14 @@ public:
     //! Get the current prune height.
     virtual std::optional<int> getPruneHeight() = 0;
 
+    //! Check if missing (e.g. pruned) block data is re-fetched from peers by
+    //! default, respecting -refetchblocks.
+    virtual bool blockDataRefetchable(bool default_value = true) = 0;
+
+    //! Fetch missing data for a bounded group of known blocks concurrently.
+    //! The prune_lock handler keeps their files from being pruned.
+    virtual bool fetchBlocks(const std::vector<uint256>& hashes, const BlockRefetchOptions& options, std::unique_ptr<Handler>& prune_lock) = 0;
+
     //! Check if the node is ready to broadcast transactions.
     virtual bool isReadyToBroadcast() = 0;
 
