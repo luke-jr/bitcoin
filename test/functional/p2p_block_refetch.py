@@ -7,7 +7,7 @@
 A pruned node normally fails requests needing pruned block data. With
 -refetchblocks (default on), the missing blocks are transparently
 re-fetched from suitable peers, stored (until re-pruned), and the request
-completes normally. Covers getblock, getrawtransaction, gettxoutproof, and REST.
+completes normally. Covers getblock, getrawtransaction, gettxoutproof, getblockstats, and REST.
 """
 
 from concurrent.futures import ThreadPoolExecutor
@@ -99,6 +99,7 @@ class BlockRefetchTest(BitcoinTestFramework):
         self.test_getrawtransaction()
         self.test_rest()
         self.test_gettxoutproof()
+        self.test_getblockstats()
         self.test_disabled()
         self.test_shared_request()
         self.test_limited_peers()
@@ -231,6 +232,20 @@ class BlockRefetchTest(BitcoinTestFramework):
         self.disconnect_nodes(0, 1)
         assert_equal(node0.verifytxoutproof(node0.gettxoutproof([proof_txid], bh_proof)), [proof_txid])
         self.connect_nodes(0, 1)
+
+    def test_getblockstats(self):
+        node0, node1 = self.nodes
+        self.log.info("Block statistics only refetch when enabled")
+        stats_height = self.funding_height + 18
+        assert_raises_rpc_error(-1, "Block not available (pruned data)", node0.getblockstats, stats_height, ["txs"])
+        assert_equal(node0.getblockstats(stats_height, ["txs"], {"refetch_blocks": True}), node1.getblockstats(stats_height, ["txs"]))
+
+        self.log.info("Undo data cannot be re-fetched, so input statistics still fail")
+        assert_raises_rpc_error(-1, "Undo data not available", node0.getblockstats, stats_height)
+        self.log.info("Blocks are not re-fetched when their undo data is needed")
+        undo_height = self.funding_height + 19
+        assert_raises_rpc_error(-1, "Block not available (pruned data)", node0.getblockstats, undo_height, ["totalfee"], {"refetch_blocks": True})
+        assert_raises_rpc_error(-1, "Block not available (pruned data)", node0.getblock, node1.getblockhash(undo_height), 0, {"refetch_blocks": False})
 
     def test_disabled(self):
         node0, node1 = self.nodes
