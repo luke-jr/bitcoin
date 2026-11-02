@@ -40,7 +40,8 @@ class AssumeutxoTest(BitcoinTestFramework):
         self.rpc_timeout = 120
         self.extra_args = [
             [],
-            [],
+            # Block data missing during background sync could otherwise be re-fetched
+            ["-refetchblocks=0"],
             [],
         ]
 

@@ -2004,6 +2004,8 @@ std::optional<int64_t> CWallet::RescanFromTime(int64_t startTime, const WalletRe
  * @param[in] start_height Height of start_block
  * @param[in] max_height  Optional max scanning height. If unset there is
  *                        no maximum and scanning can continue to the tip
+ * @param[in] refetch_options Optional settings for fetching missing blocks
+ *                        from peers. If unset, missing blocks are not fetched.
  *
  * @return ScanResult returning scan information and indicating success or
  *         failure. Return status will be set to SUCCESS if scan was
@@ -2015,7 +2017,7 @@ std::optional<int64_t> CWallet::RescanFromTime(int64_t startTime, const WalletRe
  * the main chain after to the addition of any new keys you want to detect
  * transactions for.
  */
-CWallet::ScanResult CWallet::ScanForWalletTransactions(const uint256& start_block, int start_height, std::optional<int> max_height, const WalletRescanReserver& reserver, bool fUpdate, const bool save_progress)
+CWallet::ScanResult CWallet::ScanForWalletTransactions(const uint256& start_block, int start_height, std::optional<int> max_height, const WalletRescanReserver& reserver, bool fUpdate, const bool save_progress, const interfaces::BlockRefetchOptions* refetch_options_arg)
 {
     constexpr auto INTERVAL_TIME{60s};
     auto current_time{reserver.now()};
@@ -2025,6 +2027,10 @@ CWallet::ScanResult CWallet::ScanForWalletTransactions(const uint256& start_bloc
 
     uint256 block_hash = start_block;
     ScanResult result;
+    interfaces::BlockRefetchOptions refetch_options;
+    refetch_options.enabled = false;
+    if (refetch_options_arg) refetch_options = *refetch_options_arg;
+    auto remaining_fetch_timeout{refetch_options.timeout};
 
     std::unique_ptr<FastWalletRescanFilter> fast_rescan_filter;
     if (!IsLegacy() && chain().hasBlockFilterIndex(BlockFilterType::BASIC)) fast_rescan_filter = std::make_unique<FastWalletRescanFilter>(*this);
@@ -2041,7 +2047,24 @@ CWallet::ScanResult CWallet::ScanForWalletTransactions(const uint256& start_bloc
     double progress_end = chain().guessVerificationProgress(end_hash);
     double progress_current = progress_begin;
     int block_height = start_height;
-    while (!fAbortRescan && !chain().shutdownRequested()) {
+    const auto stop_fetch{[&] {
+        return fAbortRescan.load() || chain().shutdownRequested() ||
+               (refetch_options.interrupt && refetch_options.interrupt());
+    }};
+    // The timeout applies to the whole rescan rather than to each block.
+    const auto fetch_blocks{[&](const std::vector<uint256>& hashes, std::unique_ptr<interfaces::Handler>& prune_lock) {
+        auto options{refetch_options};
+        options.timeout = remaining_fetch_timeout;
+        options.interrupt = stop_fetch;
+        const auto start{SteadyClock::now()};
+        const bool fetched{chain().fetchBlocks(hashes, options, prune_lock)};
+        if (remaining_fetch_timeout) {
+            const auto elapsed{SteadyClock::now() - start};
+            *remaining_fetch_timeout = elapsed >= *remaining_fetch_timeout ? SteadyClock::duration::zero() : *remaining_fetch_timeout - elapsed;
+        }
+        return fetched;
+    }};
+    while (!stop_fetch()) {
         if (progress_end - progress_begin > 0.0) {
             m_scanning_progress = (progress_current - progress_begin) / (progress_end - progress_begin);
         } else { // avoid divide-by-zero for single block scan range (i.e. start and stop hashes are equal)
@@ -2082,6 +2105,19 @@ CWallet::ScanResult CWallet::ScanForWalletTransactions(const uint256& start_bloc
         chain().findBlock(block_hash, FoundBlock().inActiveChain(block_still_active).nextBlock(FoundBlock().inActiveChain(next_block).hash(next_block_hash)));
 
         if (fetch_block) {
+            std::unique_ptr<interfaces::Handler> prune_lock;
+            if (refetch_options.enabled) {
+                if (!fetch_blocks({block_hash}, prune_lock)) {
+                    WalletLogPrintf("Could not fetch rescan block %s\n", block_hash.ToString());
+                    if (!stop_fetch()) {
+                        result.last_failed_block = block_hash;
+                        result.status = ScanResult::FAILURE;
+                    }
+                    break;
+                }
+                // Fetching can take a while, so the block may no longer be active.
+                chain().findBlock(block_hash, FoundBlock().inActiveChain(block_still_active));
+            }
             // Read block data
             CBlock block;
             chain().findBlock(block_hash, FoundBlock().data(block));
@@ -2159,6 +2195,9 @@ CWallet::ScanResult CWallet::ScanForWalletTransactions(const uint256& start_bloc
         result.status = ScanResult::USER_ABORT;
     } else if (block_height && chain().shutdownRequested()) {
         WalletLogPrintf("Rescan interrupted by shutdown request at block %d. Progress=%f\n", block_height, progress_current);
+        result.status = ScanResult::USER_ABORT;
+    } else if (refetch_options.interrupt && refetch_options.interrupt()) {
+        WalletLogPrintf("Rescan interrupted because the client disconnected at block %d. Progress=%f\n", block_height, progress_current);
         result.status = ScanResult::USER_ABORT;
     } else {
         WalletLogPrintf("Rescan completed in %15dms\n", Ticks<std::chrono::milliseconds>(reserver.now() - start_time));

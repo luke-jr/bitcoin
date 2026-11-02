@@ -865,6 +865,11 @@ RPCHelpMan rescanblockchain()
                 {
                     {"start_height", RPCArg::Type::NUM, RPCArg::Default{0}, "block height where the rescan should start"},
                     {"stop_height", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "the last block height that should be scanned. If none is provided it will rescan up to the tip at return time of this call."},
+                    {"options", RPCArg::Type::OBJ_NAMED_PARAMS, RPCArg::Optional::OMITTED, "",
+                        {
+                            {"refetch_blocks", RPCArg::Type::BOOL, RPCArg::Optional::OMITTED, "Whether to fetch missing block data from peers (default: enabled)"},
+                            {"refetch_timeout", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "Maximum cumulative time in milliseconds to wait for block data. 0 or omitted means no timeout."},
+                        }},
                 },
                 RPCResult{
                     RPCResult::Type::OBJ, "", "",
@@ -882,6 +887,7 @@ RPCHelpMan rescanblockchain()
     std::shared_ptr<CWallet> const pwallet = GetWalletForJSONRPCRequest(request);
     if (!pwallet) return UniValue::VNULL;
     CWallet& wallet{*pwallet};
+    const auto refetch_options{GetBlockRefetchOptions(request.context, request.params[2], wallet.chain().blockDataRefetchable(/*default_value=*/true), request.client_disconnected)};
 
     // Make sure the results are valid at least up to the most recent block
     // the user could have gotten from another RPC command prior to now
@@ -918,8 +924,8 @@ RPCHelpMan rescanblockchain()
             }
         }
 
-        // We can't rescan unavailable blocks, stop and throw an error
-        if (!pwallet->chain().hasBlocks(pwallet->GetLastBlockHash(), start_height, stop_height)) {
+        // We can't rescan unavailable blocks unless they can be re-fetched, stop and throw an error
+        if (!refetch_options.enabled && !pwallet->chain().hasBlocks(pwallet->GetLastBlockHash(), start_height, stop_height)) {
             if (pwallet->chain().havePruned() && pwallet->chain().getPruneHeight() >= start_height) {
                 throw JSONRPCError(RPC_MISC_ERROR, "Can't rescan beyond pruned data. Use RPC call getblockchaininfo to determine your pruned height.");
             }
@@ -933,7 +939,7 @@ RPCHelpMan rescanblockchain()
     }
 
     CWallet::ScanResult result =
-        pwallet->ScanForWalletTransactions(start_block, start_height, stop_height, reserver, /*fUpdate=*/true, /*save_progress=*/false);
+        pwallet->ScanForWalletTransactions(start_block, start_height, stop_height, reserver, /*fUpdate=*/true, /*save_progress=*/false, &refetch_options);
     switch (result.status) {
     case CWallet::ScanResult::SUCCESS:
         break;
