@@ -505,7 +505,11 @@ bool BlockManager::UpdatePruneLock(const std::string& name, const PruneLockInfo&
 bool BlockManager::DeletePruneLock(const std::string& name)
 {
     AssertLockHeld(::cs_main);
+    const auto it{m_prune_locks.find(name)};
+    const bool temporary{it != m_prune_locks.end() && it->second.temporary};
     m_prune_locks.erase(name);
+
+    if (temporary) return true;
 
     // Since there is no reasonable expectation for any follow-up to this prune lock, actually ensure it gets committed to disk immediately
     if (!m_block_tree_db->DeletePruneLock(name)) {
