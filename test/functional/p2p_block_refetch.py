@@ -79,6 +79,7 @@ class BlockRefetchTest(BitcoinTestFramework):
         assert node0.getblockchaininfo()['pruneheight'] > self.funding_height + 10
 
         self.test_getblock()
+        self.test_timeout()
         self.test_genesis()
         self.test_getrawtransaction()
         self.test_disabled()
@@ -109,6 +110,26 @@ class BlockRefetchTest(BitcoinTestFramework):
         self.disconnect_nodes(0, 1)
         assert_equal(node0.getblock(bh_getblock, 0), block_hex)
         self.connect_nodes(0, 1)
+
+    def test_timeout(self):
+        node0, node1 = self.nodes
+        self.log.info("refetch_timeout limits how long to wait for block data")
+        bh_timeout = node1.getblockhash(self.funding_height + 12)
+        self.disconnect_nodes(0, 1)
+        assert_raises_rpc_error(-1, "Block not available (pruned data)", node0.getblock, bh_timeout, 0, {"refetch_timeout": 100})
+        rawtx_txid = node1.getblock(bh_timeout, 1)['tx'][0]
+        assert_raises_rpc_error(-1, "Block not available", node0.getrawtransaction, rawtx_txid, 0, bh_timeout, {"refetch_timeout": 100})
+        assert_raises_rpc_error(-8, "refetch_timeout must be non-negative", node0.getblock, bh_timeout, 0, {"refetch_timeout": -1})
+        assert_raises_rpc_error(-8, "refetch_timeout is too large", node0.getblock, bh_timeout, 0, {"refetch_timeout": 2**63 - 1})
+        assert_raises_rpc_error(-3, "JSON value of type string is not of expected type number", node0.getblock, bh_timeout, 0, {"refetch_timeout": "foo"})
+
+        self.log.info("A zero refetch_timeout waits without limit")
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            rpc = get_rpc_proxy(node0.url, node0.index)
+            fetch = executor.submit(rpc.getblock, bh_timeout, 0, {"refetch_timeout": 0})
+            self.wait_until(lambda: self.active_getblock(node0), timeout=5)
+            self.connect_nodes(0, 1)
+            assert_equal(fetch.result(timeout=15), node1.getblock(bh_timeout, 0))
 
     def test_genesis(self):
         node0, node1 = self.nodes
@@ -171,6 +192,31 @@ class BlockRefetchTest(BitcoinTestFramework):
         peer.sync_with_ping()
         with p2p_lock:
             assert_equal(len(peer.pending), 1)
+
+        self.log.info("A shared in-flight block survives one request timing out")
+        timeout_hash = node1.getblockhash(self.funding_height + 152)
+        timeout_block = from_hex(CBlock(), node1.getblock(timeout_hash, 0))
+        timeout_block.calc_sha256()
+        with p2p_lock:
+            peer.block_store = {timeout_block.sha256: timeout_block}
+            peer.pending.clear()
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            rpc1 = get_rpc_proxy(node0.url, node0.index)
+            rpc2 = get_rpc_proxy(node0.url, node0.index)
+            first = executor.submit(rpc1.getblock, timeout_hash, 0, {"refetch_timeout": 1500})
+            self.wait_until(lambda: len(peer.pending) == 1)
+            second = executor.submit(rpc2.getblock, timeout_hash, 0, {"refetch_timeout": 5000})
+            self.wait_until(lambda: len(self.refetch_prune_locks(node0)) == 2)
+            assert_raises_rpc_error(-1, "Block not available (pruned data)", first.result, timeout=5)
+            assert not second.done()
+            with p2p_lock:
+                assert_equal(len(peer.pending), 1)
+                peer.send_message(msg_block(timeout_block))
+            assert_equal(second.result(timeout=5), timeout_block.serialize().hex())
+        peer.sync_with_ping()
+        with p2p_lock:
+            assert_equal(len(peer.pending), 1)
+            peer.withhold = False
         node0.disconnect_p2ps()
 
     def fork_block(self, height, time_offset):
@@ -190,6 +236,46 @@ class BlockRefetchTest(BitcoinTestFramework):
         with p2p_lock:
             limited.block_store = {recent.sha256: recent}
         assert_equal(node0.getblock(recent.hash, 0), recent.serialize().hex())
+
+        self.log.info("Limited peers are not asked for blocks outside their recent range")
+        old = self.fork_block(tip_height - 286, 1)
+        with p2p_lock:
+            limited.block_store[old.sha256] = old
+        assert_raises_rpc_error(-1, "Block not available (not fully downloaded)", node0.getblock, old.hash, 0, {"refetch_timeout": 300})
+        with p2p_lock:
+            assert old.sha256 not in limited.getdata_requests
+
+        self.log.info("The recent range of a limited peer follows its announced headers")
+        ahead_boundary = self.fork_block(tip_height - 285, 2)
+        future = []
+        prev = node0.getblockheader(node0.getbestblockhash())
+        prev_hash, prev_time = int(prev["hash"], 16), prev["time"]
+        for height in (tip_height + 1, tip_height + 2):
+            block = create_block(prev_hash, create_coinbase(height), prev_time + 1, height=height)
+            block.solve()
+            future.append(block)
+            prev_hash, prev_time = block.sha256, block.nTime
+        with p2p_lock:
+            limited.block_store[ahead_boundary.sha256] = ahead_boundary
+            limited.block_store.update({block.sha256: block for block in future})
+            limited.withhold = True
+            limited.send_message(msg_headers([CBlockHeader(block) for block in future]))
+        self.wait_until(lambda: node0.getpeerinfo()[0]["synced_headers"] == tip_height + 2)
+        assert_equal(node0.getblockcount(), tip_height)
+        assert_raises_rpc_error(-1, "Block not available (not fully downloaded)", node0.getblock, ahead_boundary.hash, 0, {"refetch_timeout": 300})
+        with p2p_lock:
+            assert ahead_boundary.sha256 not in limited.getdata_requests
+            assert ahead_boundary.sha256 not in [inv.hash for inv in limited.pending]
+        node0.disconnect_p2ps()
+
+        self.log.info("A peer without block-serving services is not used for refetch")
+        unserved = self.fork_block(tip_height - 100, 1)
+        unable = node0.add_p2p_connection(RefetchPeer(), services=NODE_WITNESS | NODE_BLAKE2B)
+        with p2p_lock:
+            unable.block_store = {unserved.sha256: unserved}
+        assert_raises_rpc_error(-1, "Block not available (not fully downloaded)", node0.getblock, unserved.hash, 0, {"refetch_timeout": 300})
+        with p2p_lock:
+            assert unserved.sha256 not in unable.getdata_requests
         node0.disconnect_p2ps()
 
         self.log.info("Blocks only known by their header are fetched too")
