@@ -37,7 +37,7 @@ from test_framework.util import (
 )
 from test_framework.wallet import MiniWallet
 
-PRUNED_NODE_ARGS = ["-fastprune", "-prune=1"]
+PRUNED_NODE_ARGS = ["-fastprune", "-prune=1", "-rest"]
 
 
 class RefetchPeer(P2PDataStore):
@@ -70,6 +70,15 @@ class BlockRefetchTest(BitcoinTestFramework):
     def refetch_prune_locks(self, node):
         return [lock for lock in node.listprunelocks()["prune_locks"] if lock["desc"] == "Block refetch in progress"]
 
+    def rest_block_status(self, node, blockhash, query=""):
+        url = urllib.parse.urlparse(node.url)
+        conn = http.client.HTTPConnection(url.hostname, url.port)
+        conn.request('GET', f'/rest/block/{blockhash}.hex{query}')
+        response = conn.getresponse()
+        response.read()
+        conn.close()
+        return response.status
+
     def run_test(self):
         node0, node1 = self.nodes
         self.wallet = MiniWallet(node1)
@@ -88,6 +97,7 @@ class BlockRefetchTest(BitcoinTestFramework):
         self.test_client_disconnect()
         self.test_genesis()
         self.test_getrawtransaction()
+        self.test_rest()
         self.test_disabled()
         self.test_shared_request()
         self.test_limited_peers()
@@ -177,6 +187,29 @@ class BlockRefetchTest(BitcoinTestFramework):
         assert_equal(rawtx["blockhash"], bh_rawtx)
         assert "fee" not in rawtx and "prevout" not in rawtx["vin"][0]
 
+    def test_rest(self):
+        node0, node1 = self.nodes
+        self.log.info("REST block requests also re-fetch pruned blocks")
+        bh_rest = node1.getblockhash(self.funding_height + 16)
+        self.disconnect_nodes(0, 1)
+        assert_equal(self.rest_block_status(node0, bh_rest, "?refetch_blocks=false"), 404)
+        assert_equal(self.rest_block_status(node0, bh_rest, "?refetch_timeout=100"), 404)
+        for query in ["?refetch_blocks=maybe", "?refetch_timeout=-1", "?refetch_timeout=foo", "?refetch_timeout=9223372036854775807"]:
+            assert_equal(self.rest_block_status(node0, bh_rest, query), 400)
+        self.connect_nodes(0, 1)
+        assert_equal(self.rest_block_status(node0, bh_rest), 200)
+
+        self.log.info("Closing an HTTP connection cancels a pending REST block fetch")
+        bh_pending = node1.getblockhash(self.funding_height + 17)
+        self.disconnect_nodes(0, 1)
+        url = urllib.parse.urlparse(node0.url)
+        conn = http.client.HTTPConnection(url.hostname, url.port)
+        conn.request('GET', f'/rest/block/{bh_pending}.hex')
+        self.wait_until(lambda: len(self.refetch_prune_locks(node0)) == 1, timeout=5)
+        conn.close()
+        self.wait_until(lambda: not self.refetch_prune_locks(node0), timeout=5)
+        self.connect_nodes(0, 1)
+
     def test_disabled(self):
         node0, node1 = self.nodes
         self.log.info("With refetch_blocks disabled via -refetchblocks=0, pruned data requests fail as before")
@@ -184,6 +217,8 @@ class BlockRefetchTest(BitcoinTestFramework):
         self.connect_nodes(0, 1)
         bh_control = node1.getblockhash(self.funding_height + 24)
         assert_raises_rpc_error(-1, "Block not available (pruned data)", node0.getblock, bh_control)
+        assert_equal(self.rest_block_status(node0, bh_control), 404)
+        assert_equal(self.rest_block_status(node0, bh_control, "?refetch_blocks=1"), 200)
         assert_equal(node0.getblock(bh_control, 0, {"refetch_blocks": True}), node1.getblock(bh_control, 0))
 
         self.log.info("Explicit options override -refetchblocks=1")
