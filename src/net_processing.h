@@ -124,6 +124,9 @@ public:
      */
     virtual bool EnsureBlockData(const CBlockIndex& block_index, const interfaces::BlockRefetchOptions& options, std::unique_ptr<interfaces::Handler>& prune_lock) = 0;
 
+    //! Resolve missing ancestor headers in bounded batches, then fetch the block. Normal header validation and work limits apply.
+    virtual bool EnsureBlockData(const uint256& hash, const interfaces::BlockRefetchOptions& options, std::unique_ptr<interfaces::Handler>& prune_lock) = 0;
+
     /** Begin running background tasks, should only be called once */
     virtual void StartScheduledTasks(CScheduler& scheduler) = 0;
 

@@ -52,6 +52,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <future>
 #include <memory>
 #include <optional>
@@ -512,6 +513,8 @@ public:
         EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
     bool EnsureBlockData(const CBlockIndex& block_index, const interfaces::BlockRefetchOptions& options, std::unique_ptr<interfaces::Handler>& prune_lock) override
         EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
+    bool EnsureBlockData(const uint256& hash, const interfaces::BlockRefetchOptions& options, std::unique_ptr<interfaces::Handler>& prune_lock) override
+        EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
     bool GetNodeStateStats(NodeId nodeid, CNodeStateStats& stats) const override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
     std::vector<TxOrphanage::OrphanTxBase> GetOrphanTransactions() override EXCLUSIVE_LOCKS_REQUIRED(!m_tx_download_mutex);
     PeerManagerInfo GetInfo() const override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
@@ -539,7 +542,13 @@ private:
         std::optional<NodeId> peer;
     };
     std::map<uint256, BlockRefetchRequest> m_block_refetches GUARDED_BY(cs_main);
-    NodeId BlockRefetchPeer(const CBlockIndex& block, const std::set<NodeId>& tried, bool include_busy = false) EXCLUSIVE_LOCKS_REQUIRED(cs_main, !m_peer_mutex);
+    NodeId BlockRefetchPeer(const CBlockIndex* block, const std::set<NodeId>& tried, bool include_busy = false) EXCLUSIVE_LOCKS_REQUIRED(cs_main, !m_peer_mutex);
+    const CBlockIndex* FetchBlockIndex(const uint256& hash, const interfaces::BlockRefetchOptions& options) EXCLUSIVE_LOCKS_REQUIRED(!cs_main, !m_peer_mutex);
+    Mutex m_header_refetch_mutex;
+    Mutex m_header_response_mutex;
+    std::condition_variable_any m_header_response_cv;
+    std::optional<std::pair<NodeId, uint256>> m_requested_header GUARDED_BY(m_header_response_mutex);
+    std::optional<CBlockHeader> m_header_response GUARDED_BY(m_header_response_mutex);
     void RequestBlockRefetch(const CBlockIndex& block, BlockRefetchRequest& request) EXCLUSIVE_LOCKS_REQUIRED(cs_main, !m_peer_mutex);
     /** Consider evicting an outbound peer based on the amount of time they've been behind our tip */
     void ConsiderEviction(CNode& pto, Peer& peer, std::chrono::seconds time_in_seconds) EXCLUSIVE_LOCKS_REQUIRED(cs_main, g_msgproc_mutex);
@@ -1968,6 +1977,8 @@ std::optional<std::string> PeerManager::FetchBlock(NodeId peer_id, const CBlockI
 static constexpr auto BLOCK_REFETCH_PEER_TIMEOUT{10s};
 /** Poll interval while waiting for a re-fetched block to be stored. */
 static constexpr auto BLOCK_REFETCH_POLL_INTERVAL{50ms};
+/** How long to wait before retrying peers that did not have a requested header. */
+static constexpr auto HEADER_REFETCH_RETRY_INTERVAL{2s};
 
 static std::optional<SteadyClock::time_point> RefetchDeadline(const std::optional<SteadyClock::duration>& timeout)
 {
@@ -2003,13 +2014,13 @@ static std::unique_ptr<interfaces::Handler> MakeRefetchPruneLock(ChainstateManag
     });
 }
 
-NodeId PeerManagerImpl::BlockRefetchPeer(const CBlockIndex& block, const std::set<NodeId>& tried, bool include_busy)
+NodeId PeerManagerImpl::BlockRefetchPeer(const CBlockIndex* block, const std::set<NodeId>& tried, bool include_busy)
 {
     AssertLockHeld(cs_main);
     NodeId candidate{-1};
     int candidate_score{-1};
     const int tip_height{m_chainman.ActiveChain().Height()};
-    const int peer_height{std::max(block.nHeight, tip_height)};
+    const int peer_height{block ? std::max(block->nHeight, tip_height) : tip_height};
     m_connman.ForEachNode([&](CNode* pnode) {
         const NodeId id{pnode->GetId()};
         if (tried.count(id) || !pnode->fSuccessfullyConnected || pnode->fDisconnect) return;
@@ -2020,7 +2031,7 @@ NodeId PeerManagerImpl::BlockRefetchPeer(const CBlockIndex& block, const std::se
         const int known_height{state && state->pindexBestKnownBlock ? state->pindexBestKnownBlock->nHeight : peer_height};
         const int effective_height{std::max(peer_height, known_height)};
         // Limited peers only serve recent blocks (with a two block buffer for possible races).
-        if (!full && effective_height - block.nHeight >= static_cast<int>(NODE_NETWORK_LIMITED_MIN_BLOCKS) - 2) return;
+        if (!full && block && effective_height - block->nHeight >= static_cast<int>(NODE_NETWORK_LIMITED_MIN_BLOCKS) - 2) return;
         if (!state || (!include_busy && state->vBlocksInFlight.size() >= MAX_BLOCKS_IN_TRANSIT_PER_PEER)) return;
         const int score{(full ? 2 : 0) + (pnode->IsInboundConn() ? 0 : 1)};
         if (score > candidate_score) {
@@ -2044,9 +2055,9 @@ void PeerManagerImpl::RequestBlockRefetch(const CBlockIndex& block, BlockRefetch
     }
     // Share existing downloads instead of stealing their in-flight state.
     if (IsBlockRequested(hash)) return;
-    const NodeId candidate{BlockRefetchPeer(block, request.tried)};
+    const NodeId candidate{BlockRefetchPeer(&block, request.tried)};
     if (candidate == -1) {
-        if (BlockRefetchPeer(block, request.tried, /*include_busy=*/true) == -1) request.tried.clear();
+        if (BlockRefetchPeer(&block, request.tried, /*include_busy=*/true) == -1) request.tried.clear();
         return;
     }
     request.tried.insert(candidate);
@@ -2116,6 +2127,150 @@ bool PeerManagerImpl::EnsureBlockData(const CBlockIndex& block_index, const inte
     LogDebug(BCLog::NET, "Block refetch incomplete for %s\n", hash.ToString());
     prune_lock.reset();
     return false;
+}
+
+const CBlockIndex* PeerManagerImpl::FetchBlockIndex(const uint256& hash, const interfaces::BlockRefetchOptions& options)
+{
+    AssertLockNotHeld(cs_main);
+    const auto deadline{RefetchDeadline(options.timeout)};
+    const auto interrupted{[&] {
+        return m_chainman.m_interrupt || (options.interrupt && options.interrupt()) ||
+               (deadline && SteadyClock::now() >= *deadline);
+    }};
+    std::optional<UniqueLock<Mutex>> lock;
+    while (!interrupted()) {
+        lock.emplace(MaybeCheckNotHeld(m_header_refetch_mutex), "m_header_refetch_mutex", __FILE__, __LINE__, /*fTry=*/true);
+        if (*lock) break;
+        lock.reset();
+        RefetchSleep(deadline);
+    }
+    if (!lock) return nullptr;
+
+    std::vector<CBlockHeader> headers;
+    std::vector<uint256> batch_tips;
+    arith_uint256 claimed_work{0};
+    size_t header_count{0};
+    uint256 next{hash};
+    const auto fetch_header{[&]() -> bool {
+        std::set<NodeId> tried;
+        SteadyClock::time_point retry_after{};
+        std::optional<CBlockHeader> header;
+        while (!interrupted()) {
+            const NodeId candidate{WITH_LOCK(cs_main, return BlockRefetchPeer(nullptr, tried))};
+            if (candidate == -1) {
+                if (!tried.empty() && SteadyClock::now() >= retry_after) tried.clear();
+                RefetchSleep(deadline);
+                continue;
+            }
+            tried.insert(candidate);
+            {
+                LOCK(m_header_response_mutex);
+                m_requested_header = {{candidate, next}};
+                m_header_response.reset();
+            }
+            m_connman.ForNode(candidate, [&](CNode* node) {
+                MakeAndPushMessage(*node, NetMsgType::GETHEADERS, CBlockLocator{}, next);
+                return true;
+            });
+            const auto peer_deadline{SteadyClock::now() + BLOCK_REFETCH_PEER_TIMEOUT};
+            while (!interrupted() && SteadyClock::now() < peer_deadline) {
+                {
+                    WAIT_LOCK(m_header_response_mutex, response_lock);
+                    auto wait_until{std::min(peer_deadline, SteadyClock::now() + BLOCK_REFETCH_POLL_INTERVAL)};
+                    if (deadline) wait_until = std::min(wait_until, *deadline);
+                    m_header_response_cv.wait_until(response_lock, wait_until, [this]() EXCLUSIVE_LOCKS_REQUIRED(m_header_response_mutex) {
+                        return m_header_response.has_value();
+                    });
+                    header = m_header_response;
+                }
+                if (header) break;
+                if (!m_connman.ForNode(candidate, [](CNode*) { return true; })) break;
+            }
+            WITH_LOCK(m_header_response_mutex, m_requested_header.reset());
+            if (header) break;
+            retry_after = SteadyClock::now() + HEADER_REFETCH_RETRY_INTERVAL;
+        }
+        if (!header) {
+            LogDebug(BCLog::NET, "Cannot discover header %s for requested block %s\n", next.ToString(), hash.ToString());
+            return false;
+        }
+        headers.push_back(*header);
+        next = header->hashPrevBlock;
+        return true;
+    }};
+    const auto process_headers{[&]() -> bool {
+        if (headers.empty()) return true;
+        std::reverse(headers.begin(), headers.end());
+        BlockValidationState state;
+        const CBlockIndex* index{nullptr};
+        if (!m_chainman.ProcessNewBlockHeaders(headers, /*min_pow_checked=*/true, state, &index)) {
+            LogDebug(BCLog::NET, "Invalid requested header chain for %s: %s\n", hash.ToString(), state.ToString());
+            return false;
+        }
+        return true;
+    }};
+
+    // The target hash commits to its ancestors. Retain one hash per batch
+    // while checking the whole chain's work, then retrieve batches in order.
+    const CBlockIndex* parent{nullptr};
+    while (!interrupted()) {
+        parent = WITH_LOCK(cs_main, return m_chainman.m_blockman.LookupBlockIndex(next));
+        if (parent) break;
+        if (header_count == static_cast<size_t>(std::numeric_limits<int>::max())) {
+            LogDebug(BCLog::NET, "Requested block %s exceeds the maximum chain height\n", hash.ToString());
+            return nullptr;
+        }
+        if (headers.size() == MAX_HEADERS_RESULTS) {
+            batch_tips.push_back(headers.front().GetHash());
+            claimed_work += CalculateClaimedHeadersWork(headers);
+            headers.clear();
+        }
+        if (!fetch_header()) return nullptr;
+        ++header_count;
+    }
+    if (!parent || interrupted()) return nullptr;
+    if (header_count == 0) return parent;
+    if (header_count > static_cast<size_t>(std::numeric_limits<int>::max() - parent->nHeight)) {
+        LogDebug(BCLog::NET, "Requested block %s exceeds the maximum chain height\n", hash.ToString());
+        return nullptr;
+    }
+    const auto work{parent->nChainWork + claimed_work + CalculateClaimedHeadersWork(headers)};
+    if (work < WITH_LOCK(cs_main, return GetAntiDoSWorkThreshold())) {
+        LogDebug(BCLog::NET, "Not indexing requested block %s: insufficient header chain work\n", hash.ToString());
+        return nullptr;
+    }
+    if (!process_headers()) return nullptr;
+
+    for (auto it{batch_tips.rbegin()}; it != batch_tips.rend(); ++it) {
+        next = *it;
+        headers.clear();
+        parent = nullptr;
+        while (!interrupted()) {
+            parent = WITH_LOCK(cs_main, return m_chainman.m_blockman.LookupBlockIndex(next));
+            if (parent) break;
+            if (headers.size() == MAX_HEADERS_RESULTS) {
+                LogError("Requested header chain for %s no longer connects to an indexed batch\n", hash.ToString());
+                return nullptr;
+            }
+            if (!fetch_header()) return nullptr;
+        }
+        if (!parent || interrupted() || !process_headers()) return nullptr;
+    }
+    return WITH_LOCK(cs_main, return m_chainman.m_blockman.LookupBlockIndex(hash));
+}
+
+bool PeerManagerImpl::EnsureBlockData(const uint256& hash, const interfaces::BlockRefetchOptions& options, std::unique_ptr<interfaces::Handler>& prune_lock)
+{
+    const auto deadline{RefetchDeadline(options.timeout)};
+    const auto* index{WITH_LOCK(cs_main, return m_chainman.m_blockman.LookupBlockIndex(hash))};
+    if (!index && options.enabled && !m_chainman.m_blockman.LoadingBlocks()) index = FetchBlockIndex(hash, options);
+    if (!index) {
+        prune_lock.reset();
+        return false;
+    }
+    auto remaining_options{options};
+    if (deadline) remaining_options.timeout = std::max(SteadyClock::duration::zero(), *deadline - SteadyClock::now());
+    return EnsureBlockData(*index, remaining_options, prune_lock);
 }
 
 std::unique_ptr<PeerManager> PeerManager::make(CConnman& connman, AddrMan& addrman,
@@ -3083,6 +3238,17 @@ void PeerManagerImpl::ProcessHeadersMessage(CNode& pfrom, Peer& peer,
                                             bool via_compact_block)
 {
     size_t nCount = headers.size();
+
+    {
+        LOCK(m_header_response_mutex);
+        if (nCount == 1 && m_requested_header == std::make_pair(pfrom.GetId(), headers.front().GetHash())) {
+            if (CheckHeadersPoW(headers, m_chainparams.GetConsensus(), peer)) {
+                m_header_response = headers.front();
+                m_header_response_cv.notify_one();
+            }
+            return;
+        }
+    }
 
     if (nCount == 0) {
         // Nothing interesting. Stop asking this peers for more headers.
