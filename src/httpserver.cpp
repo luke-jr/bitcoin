@@ -15,6 +15,7 @@
 #include <sync.h>
 #include <util/check.h>
 #include <util/signalinterrupt.h>
+#include <util/sock.h>
 #include <util/strencodings.h>
 #include <util/threadnames.h>
 #include <util/translation.h>
@@ -151,6 +152,49 @@ static std::vector<HTTPPathHandler> pathHandlers GUARDED_BY(g_httppathhandlers_m
 //! Bound listening sockets
 static std::vector<evhttp_bound_socket *> boundSockets;
 
+class HTTPConnectionState
+{
+public:
+    enum class ClientStatus {
+        CONNECTED,
+        READ_CLOSED,
+        DISCONNECTED,
+    };
+
+    explicit HTTPConnectionState(SOCKET socket) : m_socket(socket) {}
+
+    ClientStatus GetClientStatus() const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex)
+    {
+        LOCK(m_mutex);
+        if (m_disconnected) return ClientStatus::DISCONNECTED;
+
+        // libevent does not necessarily read while a response is pending. Peek
+        // without consuming a subsequent request on the nonblocking socket.
+        char byte;
+        const auto result{recv(m_socket, &byte, sizeof(byte), MSG_PEEK)};
+        if (result > 0) return ClientStatus::CONNECTED;
+        // The client may have only shut down its sending side and still await a response.
+        if (result == 0) return ClientStatus::READ_CLOSED;
+        const int error{WSAGetLastError()};
+        if (error == WSAEAGAIN) return ClientStatus::CONNECTED;
+        if (error == WSAEWOULDBLOCK || error == WSAEINTR || error == WSAEINPROGRESS) return ClientStatus::CONNECTED;
+        LogDebug(BCLog::HTTP, "Error checking HTTP client connection: %s\n", NetworkErrorString(error));
+        m_disconnected = true;
+        return ClientStatus::DISCONNECTED;
+    }
+
+    void MarkDisconnected() EXCLUSIVE_LOCKS_REQUIRED(!m_mutex)
+    {
+        LOCK(m_mutex);
+        m_disconnected = true;
+    }
+
+private:
+    const SOCKET m_socket;
+    mutable Mutex m_mutex;
+    mutable bool m_disconnected GUARDED_BY(m_mutex){false};
+};
+
 /**
  * @brief Helps keep track of open `evhttp_connection`s with active `evhttp_requests`
  *
@@ -160,8 +204,12 @@ class HTTPRequestTracker
 private:
     mutable Mutex m_mutex;
     mutable std::condition_variable m_cv;
+    struct ActiveRequests {
+        size_t count{0};
+        std::shared_ptr<HTTPConnectionState> connection;
+    };
     //! For each connection, keep a counter of how many requests are open
-    std::unordered_map<const evhttp_connection*, size_t> m_tracker GUARDED_BY(m_mutex);
+    std::unordered_map<const evhttp_connection*, ActiveRequests> m_tracker GUARDED_BY(m_mutex);
 
     void RemoveConnectionInternal(const decltype(m_tracker)::iterator it) EXCLUSIVE_LOCKS_REQUIRED(m_mutex)
     {
@@ -170,10 +218,19 @@ private:
     }
 public:
     //! Increase request counter for the associated connection by 1
-    void AddRequest(evhttp_request* req) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex)
+    std::shared_ptr<HTTPConnectionState> AddRequest(evhttp_request* req) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex)
     {
-        const evhttp_connection* conn{Assert(evhttp_request_get_connection(Assert(req)))};
-        WITH_LOCK(m_mutex, ++m_tracker[conn]);
+        evhttp_connection* conn{Assert(evhttp_request_get_connection(Assert(req)))};
+        LOCK(m_mutex);
+        auto& requests{m_tracker[conn]};
+        if (!requests.connection) {
+            auto* bev{Assert(evhttp_connection_get_bufferevent(conn))};
+            const SOCKET socket{static_cast<SOCKET>(bufferevent_getfd(bev))};
+            Assert(socket != INVALID_SOCKET);
+            requests.connection = std::make_shared<HTTPConnectionState>(socket);
+        }
+        ++requests.count;
+        return requests.connection;
     }
     //! Decrease request counter for the associated connection by 1, remove connection if counter is 0
     void RemoveRequest(evhttp_request* req) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex)
@@ -181,8 +238,8 @@ public:
         const evhttp_connection* conn{Assert(evhttp_request_get_connection(Assert(req)))};
         LOCK(m_mutex);
         auto it{m_tracker.find(conn)};
-        if (it != m_tracker.end() && it->second > 0) {
-            if (--(it->second) == 0) RemoveConnectionInternal(it);
+        if (it != m_tracker.end() && it->second.count > 0) {
+            if (--(it->second.count) == 0) RemoveConnectionInternal(it);
         }
     }
     //! Remove a connection entirely
@@ -190,7 +247,10 @@ public:
     {
         LOCK(m_mutex);
         auto it{m_tracker.find(Assert(conn))};
-        if (it != m_tracker.end()) RemoveConnectionInternal(it);
+        if (it != m_tracker.end()) {
+            it->second.connection->MarkDisconnected();
+            RemoveConnectionInternal(it);
+        }
     }
     size_t CountActiveConnections() const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex)
     {
@@ -262,9 +322,10 @@ std::string RequestMethodString(HTTPRequest::RequestMethod m)
 static void http_request_cb(struct evhttp_request* req, void* arg)
 {
     evhttp_connection* conn{evhttp_request_get_connection(req)};
+    std::shared_ptr<HTTPConnectionState> connection;
     // Track active requests
     {
-        g_requests.AddRequest(req);
+        connection = g_requests.AddRequest(req);
         evhttp_request_set_on_complete_cb(req, [](struct evhttp_request* req, void*) {
             g_requests.RemoveRequest(req);
         }, nullptr);
@@ -284,7 +345,7 @@ static void http_request_cb(struct evhttp_request* req, void* arg)
             }
         }
     }
-    auto hreq{std::make_unique<HTTPRequest>(req, *static_cast<const util::SignalInterrupt*>(arg))};
+    auto hreq{std::make_unique<HTTPRequest>(req, *static_cast<const util::SignalInterrupt*>(arg), std::move(connection))};
 
     // Early address-based allow check
     if (!ClientAllowed(hreq->GetPeer())) {
@@ -694,9 +755,17 @@ void HTTPEvent::trigger(struct timeval* tv)
     else
         evtimer_add(ev, tv); // trigger after timeval passed
 }
-HTTPRequest::HTTPRequest(struct evhttp_request* _req, const util::SignalInterrupt& interrupt, bool _replySent)
-    : req(_req), m_interrupt(interrupt), replySent(_replySent)
+HTTPRequest::HTTPRequest(struct evhttp_request* _req, const util::SignalInterrupt& interrupt, std::shared_ptr<HTTPConnectionState> connection, bool _replySent)
+    : req(_req),
+      m_interrupt(interrupt),
+      m_connection(std::move(connection)),
+      replySent(_replySent)
 {
+}
+
+bool HTTPRequest::ClientDisconnected() const
+{
+    return m_connection->GetClientStatus() == HTTPConnectionState::ClientStatus::DISCONNECTED;
 }
 
 HTTPRequest::~HTTPRequest()
