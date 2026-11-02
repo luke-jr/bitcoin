@@ -94,6 +94,17 @@ class FeatureIndexPruneTest(BitcoinTestFramework):
         for node in stats_nodes:
             assert node.gettxoutsetinfo(hash_type="muhash", hash_or_height=height_hash)['muhash']
 
+        self.log.info("check that getdescriptoractivity uses block filters to skip pruned blocks")
+        coinbase_address = self.nodes[3].getblock(height_hash, 2)['tx'][0]['vout'][0]['scriptPubKey']['address']
+        unrelated = "raw(0014" + "00" * 20 + ")"
+        assert_equal(self.nodes[0].getdescriptoractivity([height_hash], [unrelated], False)['activity'], [])
+        msg = "Block not available (pruned data)"
+        assert_raises_rpc_error(-1, msg, self.nodes[0].getdescriptoractivity, [height_hash], [f"addr({coinbase_address})"], False)
+        # Filters omit unspendable scripts, so they cannot rule out blocks for them
+        assert_raises_rpc_error(-1, msg, self.nodes[0].getdescriptoractivity, [height_hash], [unrelated, "raw(6a)"], False)
+        # Without the filter index, every pruned block must be read
+        assert_raises_rpc_error(-1, msg, self.nodes[1].getdescriptoractivity, [height_hash], [unrelated], False)
+
         # mine and sync index up to a height that will later be the pruneheight
         self.generate(self.nodes[0], 51)
         self.sync_index(height=751)
