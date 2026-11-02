@@ -5,9 +5,13 @@
 """Test the RPC HTTP basics."""
 
 from test_framework.test_framework import BitcoinTestFramework
-from test_framework.util import assert_equal, str_to_b64str
+from test_framework.address import ADDRESS_BCRT1_UNSPENDABLE
+from test_framework.util import assert_equal, ensure_for, reset_http_connection, str_to_b64str
 
 import http.client
+import json
+import select
+import socket
 import urllib.parse
 
 class HTTPBasicsTest (BitcoinTestFramework):
@@ -103,6 +107,67 @@ class HTTPBasicsTest (BitcoinTestFramework):
         conn.request('GET', f'/{"x"*10000}', '', headers)
         out1 = conn.getresponse()
         assert_equal(out1.status, http.client.BAD_REQUEST)
+
+        self.log.info("Closed or reset connections do not leave long-polling RPCs running")
+        node = self.nodes[0]
+        url = urllib.parse.urlparse(node.url)
+        authpair = f'{url.username}:{url.password}'
+        headers = {"Authorization": f"Basic {str_to_b64str(authpair)}"}
+        requests = [
+            ("waitfornewblock", []),
+            ("waitforblock", ["01" * 32]),
+            ("waitforblockheight", [node.getblockcount() + 1]),
+            ("getblocktemplate", [{"rules": ["segwit"], "longpollid": True}]),
+        ]
+        for method, params in requests:
+            for reset in (False, True):
+                conn = http.client.HTTPConnection(url.hostname, url.port)
+                conn.request('POST', '/', json.dumps({"method": method, "params": params}), headers)
+
+                def active():
+                    return any(command["method"] == method for command in node.getrpcinfo()["active_commands"])
+
+                self.wait_until(active, timeout=5)
+                if reset:
+                    reset_http_connection(conn)
+                else:
+                    conn.close()
+                self.wait_until(lambda: not active(), timeout=5)
+
+        self.log.info("A half-closed persistent HTTP/1.1 client receives the interim and final responses")
+        height = node.getblockcount() + 1
+        conn = http.client.HTTPConnection(url.hostname, url.port)
+        conn.request('POST', '/', '{"method": "getbestblockhash"}', headers)
+        assert b'"error":null' in conn.getresponse().read()
+        conn.request('POST', '/', json.dumps({"method": "waitforblockheight", "params": [height, 5000]}), headers | {"Connection": "close"})
+        conn.sock.shutdown(socket.SHUT_WR)
+
+        def active_half_closed():
+            return any(command["method"] == "waitforblockheight" for command in node.getrpcinfo()["active_commands"])
+
+        self.wait_until(active_half_closed, timeout=1)
+        ensure_for(duration=0.2, f=active_half_closed)
+        probe = b"HTTP/1.1 100 Continue\r\n\r\n"
+        assert select.select([conn.sock], [], [], 5)[0]
+        self.wait_until(lambda: conn.sock.recv(len(probe), socket.MSG_PEEK) == probe, timeout=5)
+        self.generatetoaddress(node, 1, ADDRESS_BCRT1_UNSPENDABLE, sync_fun=self.no_op)
+        response = json.loads(conn.getresponse().read())
+        assert_equal(response["result"]["height"], height)
+        conn.close()
+
+        self.log.info("A half-closed HTTP/1.0 client receives a final response without an interim response")
+        height = node.getblockcount() + 1
+        conn = http.client.HTTPConnection(url.hostname, url.port)
+        conn._http_vsn = 10
+        conn._http_vsn_str = "HTTP/1.0"
+        conn.request('POST', '/', json.dumps({"method": "waitforblockheight", "params": [height, 5000]}), headers)
+        conn.sock.shutdown(socket.SHUT_WR)
+        self.wait_until(active_half_closed, timeout=1)
+        assert not select.select([conn.sock], [], [], 0.3)[0]
+        self.generatetoaddress(node, 1, ADDRESS_BCRT1_UNSPENDABLE, sync_fun=self.no_op)
+        response = json.loads(conn.getresponse().read())
+        assert_equal(response["result"]["height"], height)
+        conn.close()
 
 
 if __name__ == '__main__':

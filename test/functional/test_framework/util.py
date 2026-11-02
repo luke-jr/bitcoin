@@ -16,6 +16,8 @@ import pathlib
 import platform
 import random
 import re
+import socket
+import struct
 import time
 
 from . import coverage
@@ -272,6 +274,12 @@ def count_bytes(hex_string):
 
 def str_to_b64str(string):
     return b64encode(string.encode('utf-8')).decode('ascii')
+
+
+def reset_http_connection(connection):
+    linger_format = "HH" if os.name == "nt" else "ii"
+    connection.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack(linger_format, 1, 0))
+    connection.close()
 
 
 def ceildiv(a, b):
