@@ -13,7 +13,8 @@ See feature_assumeutxo.py for background.
 from test_framework.address import address_to_scriptpubkey
 from test_framework.descriptors import descsum_create
 from test_framework.test_framework import BitcoinTestFramework
-from test_framework.messages import COIN
+from test_framework.messages import CBlock, COIN, from_hex
+from test_framework.p2p import P2PDataStore, p2p_lock
 from test_framework.util import (
     assert_equal,
     assert_raises_rpc_error,
@@ -180,6 +181,17 @@ class AssumeutxoTest(BitcoinTestFramework):
         self.log.info("Test that rescanning blocks from before the snapshot fails when blocks are not available from the background sync yet")
         w1 = n1.get_wallet_rpc(wallet_name)
         assert_raises_rpc_error(-1, "Failed to rescan unavailable blocks likely due to an in-progress assumeutxo background sync. Check logs or getchainstates RPC for assumeutxo background sync progress and try again later.", w1.rescanblockchain, 100)
+
+        self.log.info("A wallet rescan can refetch blocks missing during background validation")
+        blocks = [n0.getblockhash(height) for height in range(START_HEIGHT + 1, START_HEIGHT + 3)]
+        block_store = {int(blockhash, 16): from_hex(CBlock(), n0.getblock(blockhash, 0)) for blockhash in blocks}
+        peer = n1.add_p2p_connection(P2PDataStore())
+        with p2p_lock:
+            peer.block_store = block_store
+            peer.last_block_hash = int(blocks[-1], 16)
+        assert_equal(w1.rescanblockchain(START_HEIGHT + 1, START_HEIGHT + 2, {"refetch_blocks": True, "refetch_timeout": 5000}),
+                     {"start_height": START_HEIGHT + 1, "stop_height": START_HEIGHT + 2})
+        n1.disconnect_p2ps()
 
         PAUSE_HEIGHT = FINAL_HEIGHT - 40
 
