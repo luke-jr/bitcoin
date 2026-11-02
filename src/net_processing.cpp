@@ -537,7 +537,7 @@ private:
         SteadyClock::time_point retry{};
         std::optional<NodeId> peer;
     };
-    NodeId BlockRefetchPeer(const std::set<NodeId>& tried, bool include_busy = false) EXCLUSIVE_LOCKS_REQUIRED(cs_main, !m_peer_mutex);
+    NodeId BlockRefetchPeer(const CBlockIndex& block, const std::set<NodeId>& tried, bool include_busy = false) EXCLUSIVE_LOCKS_REQUIRED(cs_main, !m_peer_mutex);
     void RequestBlockRefetch(const CBlockIndex& block, BlockRefetchRequest& request) EXCLUSIVE_LOCKS_REQUIRED(cs_main, !m_peer_mutex);
     /** Consider evicting an outbound peer based on the amount of time they've been behind our tip */
     void ConsiderEviction(CNode& pto, Peer& peer, std::chrono::seconds time_in_seconds) EXCLUSIVE_LOCKS_REQUIRED(cs_main, g_msgproc_mutex);
@@ -1986,20 +1986,26 @@ static std::unique_ptr<interfaces::Handler> MakeRefetchPruneLock(ChainstateManag
     });
 }
 
-NodeId PeerManagerImpl::BlockRefetchPeer(const std::set<NodeId>& tried, bool include_busy)
+NodeId PeerManagerImpl::BlockRefetchPeer(const CBlockIndex& block, const std::set<NodeId>& tried, bool include_busy)
 {
     AssertLockHeld(cs_main);
     NodeId candidate{-1};
     int candidate_score{-1};
+    const int tip_height{m_chainman.ActiveChain().Height()};
+    const int peer_height{std::max(block.nHeight, tip_height)};
     m_connman.ForEachNode([&](CNode* pnode) {
         const NodeId id{pnode->GetId()};
         if (tried.count(id) || !pnode->fSuccessfullyConnected || pnode->fDisconnect) return;
         const PeerRef peer{GetPeerRef(id)};
         if (!peer || !CanServeBlocks(*peer) || !CanServeWitnesses(*peer)) return;
-        if ((peer->m_their_services & NODE_NETWORK) != NODE_NETWORK) return;
+        const bool full{(peer->m_their_services & NODE_NETWORK) == NODE_NETWORK};
         const auto* state{State(id)};
+        const int known_height{state && state->pindexBestKnownBlock ? state->pindexBestKnownBlock->nHeight : peer_height};
+        const int effective_height{std::max(peer_height, known_height)};
+        // Limited peers only serve recent blocks (with a two block buffer for possible races).
+        if (!full && effective_height - block.nHeight >= static_cast<int>(NODE_NETWORK_LIMITED_MIN_BLOCKS) - 2) return;
         if (!state || (!include_busy && state->vBlocksInFlight.size() >= MAX_BLOCKS_IN_TRANSIT_PER_PEER)) return;
-        const int score{pnode->IsInboundConn() ? 0 : 1};
+        const int score{(full ? 2 : 0) + (pnode->IsInboundConn() ? 0 : 1)};
         if (score > candidate_score) {
             candidate = id;
             candidate_score = score;
@@ -2021,9 +2027,9 @@ void PeerManagerImpl::RequestBlockRefetch(const CBlockIndex& block, BlockRefetch
     }
     // Share existing downloads instead of stealing their in-flight state.
     if (IsBlockRequested(hash)) return;
-    const NodeId candidate{BlockRefetchPeer(request.tried)};
+    const NodeId candidate{BlockRefetchPeer(block, request.tried)};
     if (candidate == -1) {
-        if (BlockRefetchPeer(request.tried, /*include_busy=*/true) == -1) request.tried.clear();
+        if (BlockRefetchPeer(block, request.tried, /*include_busy=*/true) == -1) request.tried.clear();
         return;
     }
     request.tried.insert(candidate);
