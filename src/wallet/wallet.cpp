@@ -78,6 +78,7 @@
 #include <exception>
 #include <optional>
 #include <ranges>
+#include <set>
 #include <stdexcept>
 #include <thread>
 #include <tuple>
@@ -2021,6 +2022,7 @@ std::optional<int64_t> CWallet::RescanFromTime(int64_t startTime, const WalletRe
 CWallet::ScanResult CWallet::ScanForWalletTransactions(const uint256& start_block, int start_height, std::optional<int> max_height, const WalletRescanReserver& reserver, bool fUpdate, const bool save_progress, const interfaces::BlockRefetchOptions* refetch_options_arg)
 {
     constexpr auto INTERVAL_TIME{60s};
+    constexpr int REFETCH_LOOKAHEAD{16};
     auto current_time{reserver.now()};
     auto start_time{reserver.now()};
 
@@ -2032,6 +2034,7 @@ CWallet::ScanResult CWallet::ScanForWalletTransactions(const uint256& start_bloc
     refetch_options.enabled = false;
     if (refetch_options_arg) refetch_options = *refetch_options_arg;
     auto remaining_fetch_timeout{refetch_options.timeout};
+    std::unique_ptr<interfaces::Handler> batch_prune_lock;
 
     std::unique_ptr<FastWalletRescanFilter> fast_rescan_filter;
     if (!IsLegacy() && chain().hasBlockFilterIndex(BlockFilterType::BASIC)) fast_rescan_filter = std::make_unique<FastWalletRescanFilter>(*this);
@@ -2048,6 +2051,8 @@ CWallet::ScanResult CWallet::ScanForWalletTransactions(const uint256& start_bloc
     double progress_end = chain().guessVerificationProgress(end_hash);
     double progress_current = progress_begin;
     int block_height = start_height;
+    int prefetched_height{start_height - 1};
+    std::set<uint256> prefetched_blocks;
     const auto stop_fetch{[&] {
         return fAbortRescan.load() || m_unloading.load() || chain().shutdownRequested() ||
                (refetch_options.interrupt && refetch_options.interrupt());
@@ -2066,6 +2071,34 @@ CWallet::ScanResult CWallet::ScanForWalletTransactions(const uint256& start_bloc
         return fetched;
     }};
     while (!stop_fetch()) {
+        if (refetch_options.enabled && block_height > prefetched_height) {
+            prefetched_blocks.clear();
+            std::vector<uint256> hashes;
+            uint256 hash{block_hash};
+            const int last_height{std::min(max_height.value_or(WITH_LOCK(cs_wallet, return GetLastBlockHeight())), block_height + REFETCH_LOOKAHEAD - 1)};
+            if (fast_rescan_filter) fast_rescan_filter->UpdateIfNeeded();
+            for (int height{block_height}; height <= last_height; ++height) {
+                const auto matches{fast_rescan_filter ? fast_rescan_filter->MatchesBlock(hash) : std::optional<bool>{}};
+                if (!matches || *matches) {
+                    hashes.push_back(hash);
+                    prefetched_blocks.insert(hash);
+                }
+                prefetched_height = height;
+                bool next{false};
+                uint256 next_hash;
+                chain().findBlock(hash, FoundBlock().nextBlock(FoundBlock().inActiveChain(next).hash(next_hash)));
+                if (!next) break;
+                hash = next_hash;
+            }
+            if (!fetch_blocks(hashes, batch_prune_lock)) {
+                WalletLogPrintf("Could not fetch all blocks in rescan batch ending at height %d\n", prefetched_height);
+                if (!stop_fetch()) {
+                    result.last_failed_block = block_hash;
+                    result.status = ScanResult::FAILURE;
+                }
+                break;
+            }
+        }
         if (progress_end - progress_begin > 0.0) {
             m_scanning_progress = (progress_current - progress_begin) / (progress_end - progress_begin);
         } else { // avoid divide-by-zero for single block scan range (i.e. start and stop hashes are equal)
@@ -2107,7 +2140,8 @@ CWallet::ScanResult CWallet::ScanForWalletTransactions(const uint256& start_bloc
 
         if (fetch_block) {
             std::unique_ptr<interfaces::Handler> prune_lock;
-            if (refetch_options.enabled) {
+            if (refetch_options.enabled && !prefetched_blocks.contains(block_hash)) {
+                // Earlier blocks can extend a descriptor's range, invalidating lookahead filter misses.
                 if (!fetch_blocks({block_hash}, prune_lock)) {
                     WalletLogPrintf("Could not fetch rescan block %s\n", block_hash.ToString());
                     if (!stop_fetch()) {
