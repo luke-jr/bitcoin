@@ -7,7 +7,7 @@
 A pruned node normally fails requests needing pruned block data. With
 -refetchblocks (default on), the missing blocks are transparently
 re-fetched from suitable peers, stored (until re-pruned), and the request
-completes normally.
+completes normally. Covers getblock, getrawtransaction, gettxoutproof, and REST.
 """
 
 from concurrent.futures import ThreadPoolExecutor
@@ -98,6 +98,7 @@ class BlockRefetchTest(BitcoinTestFramework):
         self.test_genesis()
         self.test_getrawtransaction()
         self.test_rest()
+        self.test_gettxoutproof()
         self.test_disabled()
         self.test_shared_request()
         self.test_limited_peers()
@@ -208,6 +209,27 @@ class BlockRefetchTest(BitcoinTestFramework):
         self.wait_until(lambda: len(self.refetch_prune_locks(node0)) == 1, timeout=5)
         conn.close()
         self.wait_until(lambda: not self.refetch_prune_locks(node0), timeout=5)
+        self.connect_nodes(0, 1)
+
+    def test_gettxoutproof(self):
+        node0, node1 = self.nodes
+        self.log.info("gettxoutproof with a block hash re-fetches pruned blocks")
+        bh_proof = node1.getblockhash(self.funding_height + 21)
+        proof_txid = node1.getblock(bh_proof, 1)['tx'][0]
+        assert_raises_rpc_error(-1, "Block not available (pruned data)", node0.gettxoutproof, [proof_txid], bh_proof, {"refetch_blocks": False})
+        proof = node0.gettxoutproof([proof_txid], bh_proof)
+        assert_equal(node0.verifytxoutproof(proof), [proof_txid])
+
+        self.log.info("gettxoutproof without a block hash also re-fetches pruned blocks")
+        bh_nohash = node1.getblockhash(self.funding_height + 20)
+        nohash_txid = node1.getblock(bh_nohash, 1)['tx'][0]
+        assert_raises_rpc_error(-1, "Block not available (pruned data)", node0.gettxoutproof, [nohash_txid], None, {"refetch_blocks": False})
+        proof = node0.gettxoutproof([nohash_txid], None, {"refetch_timeout": 5000})
+        assert_equal(node0.verifytxoutproof(proof), [nohash_txid])
+
+        self.log.info("gettxoutproof works offline on the re-fetched block")
+        self.disconnect_nodes(0, 1)
+        assert_equal(node0.verifytxoutproof(node0.gettxoutproof([proof_txid], bh_proof)), [proof_txid])
         self.connect_nodes(0, 1)
 
     def test_disabled(self):
