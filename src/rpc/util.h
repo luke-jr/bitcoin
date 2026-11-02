@@ -67,6 +67,12 @@ extern const std::string EXAMPLE_ADDRESS[2];
 class FillableSigningProvider;
 class CScript;
 struct Sections;
+namespace interfaces {
+struct BlockRefetchOptions;
+}
+
+//! Parse refetch options, applying the per-method and -refetchblocks defaults.
+interfaces::BlockRefetchOptions GetBlockRefetchOptions(const std::any& context, const UniValue& options, bool method_default);
 
 /**
  * Gets all existing output types formatted for RPC help sections.

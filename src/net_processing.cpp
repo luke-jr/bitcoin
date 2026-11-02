@@ -17,6 +17,8 @@
 #include <hash.h>
 #include <headerssync.h>
 #include <index/blockfilterindex.h>
+#include <interfaces/chain.h>
+#include <interfaces/handler.h>
 #include <kernel/chain.h>
 #include <kernel/mempool_entry.h>
 #include <logging.h>
@@ -506,6 +508,8 @@ public:
     void StartScheduledTasks(CScheduler& scheduler) override;
     void CheckForStaleTipAndEvictPeers() override;
     std::optional<std::string> FetchBlock(NodeId peer_id, const uint256& hash, const CBlockIndex* block_index) override
+        EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
+    bool EnsureBlockData(const CBlockIndex& block_index, const interfaces::BlockRefetchOptions& options, std::unique_ptr<interfaces::Handler>& prune_lock) override
         EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
     bool GetNodeStateStats(NodeId nodeid, CNodeStateStats& stats) const override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
     std::vector<TxOrphanage::OrphanTxBase> GetOrphanTransactions() override EXCLUSIVE_LOCKS_REQUIRED(!m_tx_download_mutex);
@@ -1948,6 +1952,12 @@ std::optional<std::string> PeerManager::FetchBlock(NodeId peer_id, const CBlockI
 {
     const uint256& hash{block_index.GetBlockHash()};
     return FetchBlock(peer_id, hash, &block_index);
+}
+
+bool PeerManagerImpl::EnsureBlockData(const CBlockIndex& block_index, const interfaces::BlockRefetchOptions& options, std::unique_ptr<interfaces::Handler>& prune_lock)
+{
+    AssertLockNotHeld(cs_main);
+    return WITH_LOCK(cs_main, return (block_index.nStatus & BLOCK_HAVE_DATA) != 0);
 }
 
 std::unique_ptr<PeerManager> PeerManager::make(CConnman& connman, AddrMan& addrman,

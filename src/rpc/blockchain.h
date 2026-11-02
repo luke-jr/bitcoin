@@ -15,6 +15,7 @@
 #include <validation.h>
 
 #include <any>
+#include <memory>
 #include <stdint.h>
 #include <vector>
 
@@ -22,6 +23,10 @@ class CBlock;
 class CBlockIndex;
 class Chainstate;
 class UniValue;
+namespace interfaces {
+struct BlockRefetchOptions;
+class Handler;
+} // namespace interfaces
 namespace node {
 class BlockManager;
 struct NodeContext;
@@ -68,5 +73,7 @@ UniValue CreateUTXOSnapshot(
 //! Return height of highest block that has been pruned, or std::nullopt if no blocks have been pruned
 std::optional<int> GetPruneHeight(const node::BlockManager& blockman, const CChain& chain) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 void CheckBlockDataAvailability(node::BlockManager& blockman, const CBlockIndex& blockindex, bool check_for_undo) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+//! Best effort: fetch missing block data and hold a temporary prune lock through the caller's read.
+bool MaybeRefetchBlockData(const std::any& context, const uint256& hash, const interfaces::BlockRefetchOptions& options, std::unique_ptr<interfaces::Handler>& prune_lock);
 
 #endif // BITCOIN_RPC_BLOCKCHAIN_H

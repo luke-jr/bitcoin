@@ -12,6 +12,7 @@
 #include <validationinterface.h>
 
 #include <chrono>
+#include <memory>
 
 class AddrMan;
 class CChainParams;
@@ -21,6 +22,10 @@ class ChainstateManager;
 namespace node {
 class Warnings;
 } // namespace node
+namespace interfaces {
+struct BlockRefetchOptions;
+class Handler;
+} // namespace interfaces
 
 /** Whether transaction reconciliation protocol should be enabled by default. */
 static constexpr bool DEFAULT_TXRECONCILIATION_ENABLE{false};
@@ -109,6 +114,15 @@ public:
      */
     std::optional<std::string> FetchBlock(NodeId peer_id, const CBlockIndex& block_index);
     virtual std::optional<std::string> FetchBlock(NodeId peer_id, const uint256& hash, const CBlockIndex* block_index) = 0;
+
+    /**
+     * Ensure the block data for the given block index is available locally,
+     * fetching it from suitable peers if it was pruned or never downloaded.
+     * Must not be called with cs_main held.
+     *
+     * @returns true if the block data is available when returning.
+     */
+    virtual bool EnsureBlockData(const CBlockIndex& block_index, const interfaces::BlockRefetchOptions& options, std::unique_ptr<interfaces::Handler>& prune_lock) = 0;
 
     /** Begin running background tasks, should only be called once */
     virtual void StartScheduledTasks(CScheduler& scheduler) = 0;

@@ -11,7 +11,9 @@
 #include <common/types.h>
 #include <consensus/amount.h>
 #include <core_io.h>
+#include <interfaces/chain.h>
 #include <key_io.h>
+#include <node/context.h>
 #include <node/types.h>
 #include <outputtype.h>
 #include <pow.h>
@@ -23,6 +25,7 @@
 #include <tinyformat.h>
 #include <uint256.h>
 #include <univalue.h>
+#include <util/any.h>
 #include <util/check.h>
 #include <util/result.h>
 #include <util/strencodings.h>
@@ -45,6 +48,18 @@ using util::TrimString;
 
 const std::string UNIX_EPOCH_TIME = "UNIX epoch time";
 const std::string EXAMPLE_ADDRESS[2] = {"bc1q09vm5lfy0j5reeulh4x5752q25uqqvz34hufdl", "bc1q02ad21edsxd23d32dfgqqsz4vv4nmtfzuklhy3"};
+
+interfaces::BlockRefetchOptions GetBlockRefetchOptions(const std::any& context, const UniValue& options, bool method_default)
+{
+    const node::NodeContext* node{util::AnyPtr<node::NodeContext>(context)};
+    interfaces::BlockRefetchOptions result;
+    result.enabled = node && node->args ? node->args->GetBoolArg("-refetchblocks").value_or(method_default) : method_default;
+    if (options.isObject()) {
+        const UniValue& enabled{options["refetch_blocks"]};
+        if (!enabled.isNull()) result.enabled = enabled.get_bool();
+    }
+    return result;
+}
 
 std::string GetAllOutputTypes()
 {

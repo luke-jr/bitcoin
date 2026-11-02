@@ -26,6 +26,8 @@
 #include <hash.h>
 #include <index/blockfilterindex.h>
 #include <index/coinstatsindex.h>
+#include <interfaces/chain.h>
+#include <interfaces/handler.h>
 #include <interfaces/mining.h>
 #include <kernel/coinstats.h>
 #include <key_io.h>
@@ -51,6 +53,7 @@
 #include <txmempool.h>
 #include <undo.h>
 #include <univalue.h>
+#include <util/any.h>
 #include <util/check.h>
 #include <util/fs.h>
 #include <util/strencodings.h>
@@ -885,6 +888,18 @@ static RPCHelpMan getblockheader()
     return blockheaderToJSON(*tip, *pblockindex, chainman.GetConsensus().powLimit);
 },
     };
+}
+
+bool MaybeRefetchBlockData(const std::any& context, const uint256& hash, const interfaces::BlockRefetchOptions& options, std::unique_ptr<interfaces::Handler>& prune_lock)
+{
+    NodeContext* node{util::AnyPtr<NodeContext>(context)};
+    if (!node || !node->chainman) return false;
+    const CBlockIndex* blockindex{WITH_LOCK(::cs_main, return node->chainman->m_blockman.LookupBlockIndex(hash))};
+    if (!blockindex) return false;
+    if (!options.enabled || !node->peerman) {
+        return WITH_LOCK(::cs_main, return (blockindex->nStatus & BLOCK_HAVE_DATA) != 0);
+    }
+    return node->peerman->EnsureBlockData(*blockindex, options, prune_lock);
 }
 
 void CheckBlockDataAvailability(BlockManager& blockman, const CBlockIndex& blockindex, bool check_for_undo)
