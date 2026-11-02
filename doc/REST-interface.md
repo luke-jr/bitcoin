@@ -40,6 +40,8 @@ To query for a confirmed transaction, enable the transaction index via "txindex=
 - `GET /rest/block/<BLOCK-HASH>.<bin|hex|json>`
 - `GET /rest/block/notxdetails/<BLOCK-HASH>.<bin|hex|json>`
 
+Block endpoints may include `?refetch_blocks=<0|1>` to override block refetching for the request and `?refetch_timeout=<milliseconds>` to set a maximum wait. A timeout of 0 or an omitted timeout means no timeout.
+
 Given a block hash: returns a block, in binary, hex-encoded binary or JSON formats.
 Responds with 404 if the block doesn't exist.
 

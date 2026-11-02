@@ -16,6 +16,8 @@
 #include <httpserver.h>
 #include <index/blockfilterindex.h>
 #include <index/txindex.h>
+#include <interfaces/chain.h>
+#include <interfaces/handler.h>
 #include <node/blockstorage.h>
 #include <node/context.h>
 #include <primitives/block.h>
@@ -407,12 +409,38 @@ static bool rest_block(const std::any& context,
         return RESTERR(req, HTTP_BAD_REQUEST, "Invalid hash: " + hashStr);
     }
 
+    UniValue refetch_options(UniValue::VOBJ);
+    if (const auto value{req->GetQueryParameter("refetch_blocks")}) {
+        if (*value == "1" || *value == "true") {
+            refetch_options.pushKV("refetch_blocks", true);
+        } else if (*value == "0" || *value == "false") {
+            refetch_options.pushKV("refetch_blocks", false);
+        } else {
+            return RESTERR(req, HTTP_BAD_REQUEST, "Invalid refetch_blocks value");
+        }
+    }
+    if (const auto value{req->GetQueryParameter("refetch_timeout")}) {
+        int64_t timeout;
+        if (!ParseInt64(*value, &timeout) || timeout < 0) {
+            return RESTERR(req, HTTP_BAD_REQUEST, "Invalid refetch_timeout value");
+        }
+        refetch_options.pushKV("refetch_timeout", timeout);
+    }
+    interfaces::BlockRefetchOptions options;
+    try {
+        options = GetBlockRefetchOptions(context, refetch_options, /*method_default=*/true, [req] { return req->ClientDisconnected(); });
+    } catch (const UniValue& error) {
+        return RESTERR(req, HTTP_BAD_REQUEST, error["message"].get_str());
+    }
+    std::unique_ptr<interfaces::Handler> prune_lock;
+
     FlatFilePos pos{};
     const CBlockIndex* pblockindex = nullptr;
     const CBlockIndex* tip = nullptr;
     ChainstateManager* maybe_chainman = GetChainman(context, req);
     if (!maybe_chainman) return false;
     ChainstateManager& chainman = *maybe_chainman;
+    MaybeRefetchBlockData(context, *hash, options, prune_lock);
     {
         LOCK(cs_main);
         tip = chainman.ActiveChain().Tip();
