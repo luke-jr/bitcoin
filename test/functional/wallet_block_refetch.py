@@ -6,6 +6,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
+import shutil
 
 from test_framework.descriptors import descsum_create
 from test_framework.script_util import key_to_p2wpkh_script
@@ -14,6 +15,7 @@ from test_framework.util import (
     assert_equal,
     assert_raises_rpc_error,
     get_rpc_proxy,
+    p2p_port,
 )
 from test_framework.wallet import MiniWallet
 from test_framework.wallet_util import generate_keypair
@@ -43,6 +45,8 @@ class WalletBlockRefetchTest(BitcoinTestFramework):
         self.generate(self.wallet, 200)
 
         self.privkey, pubkey = generate_keypair(wif=True)
+        self.log.info("Back up wallets synced before the funding blocks")
+        self.old_backup = self.create_backup(f"wpkh({self.privkey})", "old")
 
         self.wallet.send_to(from_node=node1, scriptPubKey=key_to_p2wpkh_script(pubkey), amount=100_000_000)
         self.generate(node1, 1)
@@ -58,6 +62,21 @@ class WalletBlockRefetchTest(BitcoinTestFramework):
 
         self.test_rescanblockchain()
         self.test_import_rescan()
+        self.test_load_wallet()
+
+    def create_backup(self, desc, name):
+        node0 = self.nodes[0]
+        node0.createwallet(wallet_name=name, blank=True)
+        wallet = node0.get_wallet_rpc(name)
+        assert_equal(wallet.importdescriptors([{"desc": descsum_create(desc), "timestamp": "now"}])[0]["success"], True)
+        backup = self.options.tmpdir + f"/{name}.bak"
+        wallet.backupwallet(backup)
+        node0.unloadwallet(name)
+        return backup
+
+    def copy_old_wallet(self, node, name):
+        (node.wallets_path / name).mkdir()
+        shutil.copyfile(self.old_backup, node.wallets_path / name / "wallet.dat")
 
     def import_wallet(self, name):
         node = self.nodes[0]
@@ -116,6 +135,26 @@ class WalletBlockRefetchTest(BitcoinTestFramework):
         assert_equal(wallet.importdescriptors(request)[0]["success"], True)
         assert_equal(wallet.getbalance(), Decimal("1"))
         node0.unloadwallet("import")
+        self.disconnect_nodes(0, 1)
+
+    def test_load_wallet(self):
+        node0 = self.nodes[0]
+        self.log.info("Loading an old wallet at startup re-fetches pruned blocks")
+        self.stop_node(0)
+        self.copy_old_wallet(node0, "startup")
+        self.start_node(0, extra_args=PRUNED_NODE_ARGS + ["-wallet=startup", f"-connect=127.0.0.1:{p2p_port(1)}"])
+        assert_equal(node0.get_wallet_rpc("startup").getbalance(), Decimal("1"))
+        self.restart_node(0)
+
+        self.log.info("loadwallet and restorewallet re-fetch pruned blocks")
+        self.connect_nodes(0, 1)
+        self.copy_old_wallet(node0, "load")
+        node0.loadwallet("load")
+        assert_equal(node0.get_wallet_rpc("load").getbalance(), Decimal("1"))
+        node0.restorewallet("restored", self.old_backup)
+        assert_equal(node0.get_wallet_rpc("restored").getbalance(), Decimal("1"))
+        node0.unloadwallet("load")
+        node0.unloadwallet("restored")
         self.disconnect_nodes(0, 1)
 
 
