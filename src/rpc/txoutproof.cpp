@@ -8,6 +8,8 @@
 #include <coins.h>
 #include <consensus/validation.h>
 #include <index/txindex.h>
+#include <interfaces/chain.h>
+#include <interfaces/handler.h>
 #include <merkleblock.h>
 #include <node/blockstorage.h>
 #include <primitives/transaction.h>
@@ -39,6 +41,8 @@ static RPCHelpMan gettxoutproof()
             {"options", RPCArg::Type::OBJ_NAMED_PARAMS, RPCArg::Optional::OMITTED, "",
                 {
                     {"prove_witness", RPCArg::Type::BOOL, RPCArg::Default{false}, "If true, proves the associated wtxid/hash of the specified transactions instead of txid"},
+                    {"refetch_blocks", RPCArg::Type::BOOL, RPCArg::Optional::OMITTED, "Whether to fetch missing block data from peers (default: enabled)"},
+                    {"refetch_timeout", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "Maximum time in milliseconds to wait for block data. 0 or omitted means no timeout."},
                 },
             },
         },
@@ -81,13 +85,16 @@ static RPCHelpMan gettxoutproof()
             }
             const UniValue options{request.params[2].isNull() ? UniValue::VOBJ : request.params[2]};
             bool prove_witness = options["prove_witness"].isNull() ? false : options["prove_witness"].get_bool();
+            const auto refetch_options{GetBlockRefetchOptions(request.context, options, /*method_default=*/true, request.client_disconnected)};
+            std::unique_ptr<interfaces::Handler> prune_lock;
 
             const CBlockIndex* pblockindex = nullptr;
             uint256 hashBlock;
             ChainstateManager& chainman = EnsureAnyChainman(request.context);
             if (!request.params[1].isNull()) {
-                LOCK(cs_main);
                 hashBlock = ParseHashV(request.params[1], "blockhash");
+                MaybeRefetchBlockData(request.context, hashBlock, refetch_options, prune_lock);
+                LOCK(cs_main);
                 pblockindex = chainman.m_blockman.LookupBlockIndex(hashBlock);
                 if (!pblockindex) {
                     throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Block not found");
@@ -123,6 +130,11 @@ static RPCHelpMan gettxoutproof()
                 if (!pblockindex) {
                     throw JSONRPCError(RPC_INTERNAL_ERROR, "Transaction index corrupt");
                 }
+            }
+
+            // A supplied block hash was already refetched above.
+            if (request.params[1].isNull()) {
+                MaybeRefetchBlockData(request.context, *pblockindex, refetch_options, prune_lock);
             }
 
             {

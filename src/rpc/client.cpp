@@ -223,6 +223,8 @@ static const CRPCConvertParam vRPCConvertParams[] =
     { "gettxoutproof", 0, "txids" },
     { "gettxoutproof", 2, "options" },
     { "gettxoutproof", 2, "prove_witness" },
+    { "gettxoutproof", 2, "refetch_blocks" },
+    { "gettxoutproof", 2, "refetch_timeout" },
     { "verifytxoutproof", 1, "options" },
     { "verifytxoutproof", 1, "verify_witness" },
     { "gettxoutsetinfo", 1, "hash_or_height", /*also_string=*/true },
