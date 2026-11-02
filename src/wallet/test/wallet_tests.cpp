@@ -281,6 +281,9 @@ BOOST_FIXTURE_TEST_CASE(importmulti_rescan, TestChain100Setup)
         request.m_wallet_restriction = "";
         request.params.setArray();
         request.params.push_back(std::move(keys));
+        UniValue options(UniValue::VOBJ);
+        options.pushKV("refetch_blocks", false);
+        request.params.push_back(std::move(options));
 
         UniValue response = importmulti().HandleRequest(request);
         BOOST_CHECK_EQUAL(response.write(),

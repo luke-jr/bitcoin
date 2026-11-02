@@ -1971,7 +1971,7 @@ void CWallet::MaybeUpdateBirthTime(int64_t time)
  * returned will be higher than startTime if relevant blocks could not be read,
  * or unset if the scan was interrupted.
  */
-std::optional<int64_t> CWallet::RescanFromTime(int64_t startTime, const WalletRescanReserver& reserver, bool update)
+std::optional<int64_t> CWallet::RescanFromTime(int64_t startTime, const WalletRescanReserver& reserver, bool update, const interfaces::BlockRefetchOptions* refetch_options)
 {
     // Find starting block. May be null if nCreateTime is greater than the
     // highest blockchain timestamp, in which case there is nothing that needs
@@ -1982,7 +1982,7 @@ std::optional<int64_t> CWallet::RescanFromTime(int64_t startTime, const WalletRe
     WalletLogPrintf("%s: Rescanning last %i blocks\n", __func__, start ? WITH_LOCK(cs_wallet, return GetLastBlockHeight()) - start_height + 1 : 0);
 
     if (start) {
-        ScanResult result = ScanForWalletTransactions(start_block, start_height, /*max_height=*/{}, reserver, /*fUpdate=*/update, /*save_progress=*/false);
+        ScanResult result = ScanForWalletTransactions(start_block, start_height, /*max_height=*/{}, reserver, /*fUpdate=*/update, /*save_progress=*/false, refetch_options);
         if (result.status == ScanResult::USER_ABORT) return std::nullopt;
         if (result.status == ScanResult::FAILURE) {
             int64_t time_max;

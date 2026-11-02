@@ -89,9 +89,9 @@ static bool GetWalletAddressesForKey(const LegacyScriptPubKeyMan* spk_man, const
 
 static const int64_t TIMESTAMP_MIN = 0;
 
-static int64_t RescanFromTimeOrThrow(CWallet& wallet, const WalletRescanReserver& reserver, int64_t time_begin, bool update)
+static int64_t RescanFromTimeOrThrow(CWallet& wallet, const WalletRescanReserver& reserver, int64_t time_begin, bool update, const interfaces::BlockRefetchOptions* refetch_options = nullptr)
 {
-    const auto scanned_time{wallet.RescanFromTime(time_begin, reserver, update)};
+    const auto scanned_time{wallet.RescanFromTime(time_begin, reserver, update, refetch_options)};
     if (!scanned_time) {
         throw JSONRPCError(RPC_MISC_ERROR, wallet.IsAbortingRescan() ? "Rescan aborted by user." : "Rescan interrupted.");
     }
@@ -1405,6 +1405,8 @@ RPCHelpMan importmulti()
                     {"options", RPCArg::Type::OBJ_NAMED_PARAMS, RPCArg::Optional::OMITTED, "",
                         {
                             {"rescan", RPCArg::Type::BOOL, RPCArg::Default{true}, "Scan the chain and mempool for wallet transactions after all imports."},
+                            {"refetch_blocks", RPCArg::Type::BOOL, RPCArg::Optional::OMITTED, "Whether to fetch missing block data from peers (default: enabled)"},
+                            {"refetch_timeout", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "Maximum cumulative time in milliseconds to wait for block data. 0 or omitted means no timeout."},
                         },
                         RPCArgOptions{.oneline_description="options"}},
                 },
@@ -1435,6 +1437,7 @@ RPCHelpMan importmulti()
     std::shared_ptr<CWallet> const pwallet = GetWalletForJSONRPCRequest(mainRequest);
     if (!pwallet) return UniValue::VNULL;
     CWallet& wallet{*pwallet};
+    const auto refetch_options{GetBlockRefetchOptions(mainRequest.context, mainRequest.params[1], wallet.chain().blockDataRefetchable(/*default_value=*/true), mainRequest.client_disconnected)};
 
     // Make sure the results are valid at least up to the most recent block
     // the user could have gotten from another RPC command prior to now
@@ -1508,7 +1511,7 @@ RPCHelpMan importmulti()
         }
     }
     if (fRescan && fRunScan && requests.size()) {
-        int64_t scannedTime = RescanFromTimeOrThrow(*pwallet, reserver, nLowestTimestamp, /*update=*/true);
+        int64_t scannedTime = RescanFromTimeOrThrow(*pwallet, reserver, nLowestTimestamp, /*update=*/true, &refetch_options);
         pwallet->ResubmitWalletTransactions(/*relay=*/false, /*force=*/true);
 
         if (pwallet->IsAbortingRescan()) {
@@ -1763,6 +1766,11 @@ RPCHelpMan importdescriptors()
                             },
                         },
                         RPCArgOptions{.oneline_description="seeds"}},
+                    {"options", RPCArg::Type::OBJ_NAMED_PARAMS, RPCArg::Optional::OMITTED, "",
+                        {
+                            {"refetch_blocks", RPCArg::Type::BOOL, RPCArg::Optional::OMITTED, "Whether to fetch missing block data from peers (default: enabled)"},
+                            {"refetch_timeout", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "Maximum cumulative time in milliseconds to wait for block data. 0 or omitted means no timeout."},
+                        }},
                 },
                 RPCResult{
                     RPCResult::Type::ARR, "", "Response is an array with the same size as the input that has the execution result",
@@ -1791,6 +1799,7 @@ RPCHelpMan importdescriptors()
     std::shared_ptr<CWallet> const pwallet = GetWalletForJSONRPCRequest(main_request);
     if (!pwallet) return UniValue::VNULL;
     CWallet& wallet{*pwallet};
+    const auto refetch_options{GetBlockRefetchOptions(main_request.context, main_request.params[2], wallet.chain().blockDataRefetchable(/*default_value=*/true), main_request.client_disconnected)};
 
     // Make sure the results are valid at least up to the most recent block
     // the user could have gotten from another RPC command prior to now
@@ -1885,7 +1894,7 @@ RPCHelpMan importdescriptors()
 
     // Rescan the blockchain using the lowest timestamp
     if (rescan) {
-        int64_t scanned_time = RescanFromTimeOrThrow(*pwallet, reserver, lowest_timestamp, /*update=*/true);
+        int64_t scanned_time = RescanFromTimeOrThrow(*pwallet, reserver, lowest_timestamp, /*update=*/true, &refetch_options);
         pwallet->ResubmitWalletTransactions(/*relay=*/false, /*force=*/true);
 
         if (pwallet->IsAbortingRescan()) {

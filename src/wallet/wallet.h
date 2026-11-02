@@ -636,7 +636,7 @@ public:
     void blockConnected(ChainstateRole role, const interfaces::BlockInfo& block) override;
     void blockDisconnected(const interfaces::BlockInfo& block) override;
     void updatedBlockTip() override;
-    std::optional<int64_t> RescanFromTime(int64_t startTime, const WalletRescanReserver& reserver, bool update);
+    std::optional<int64_t> RescanFromTime(int64_t startTime, const WalletRescanReserver& reserver, bool update, const interfaces::BlockRefetchOptions* refetch_options = nullptr);
 
     struct ScanResult {
         enum { SUCCESS, FAILURE, USER_ABORT } status = SUCCESS;
