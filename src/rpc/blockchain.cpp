@@ -3384,6 +3384,14 @@ static RPCHelpMan getdescriptoractivity()
         }
     }
 
+    // Block filters omit unspendable and empty scripts, so they can only rule out blocks when watching for neither.
+    GCSFilter::ElementSet filter_scripts;
+    bool use_filters{true};
+    for (const auto& script : scripts_to_watch) {
+        if (script.empty() || script.IsUnspendable()) use_filters = false;
+        filter_scripts.emplace(script.begin(), script.end());
+    }
+
     const auto AddSpend = [&](
             const CScript& spk,
             const CAmount val,
@@ -3437,6 +3445,12 @@ static RPCHelpMan getdescriptoractivity()
     }
 
     for (const CBlockIndex* blockindex : blockindexes_sorted) {
+        if (use_filters) {
+            if (const auto* index{GetBlockFilterIndex(BlockFilterType::BASIC)}) {
+                BlockFilter filter;
+                if (index->LookupFilter(blockindex, filter) && !filter.GetFilter().MatchAny(filter_scripts)) continue;
+            }
+        }
         const CBlock block{GetBlockChecked(chainman.m_blockman, *blockindex)};
         const CBlockUndo block_undo{GetUndoChecked(*blockman, *blockindex)};
 
