@@ -169,6 +169,7 @@ bool AddWallet(WalletContext& context, const std::shared_ptr<CWallet>& wallet)
 bool RemoveWallet(WalletContext& context, const std::shared_ptr<CWallet>& wallet, std::optional<bool> load_on_start, std::vector<bilingual_str>& warnings)
 {
     assert(wallet);
+    wallet->SetUnloading();
 
     interfaces::Chain& chain = wallet->chain();
     std::string name = wallet->GetName();
@@ -2048,7 +2049,7 @@ CWallet::ScanResult CWallet::ScanForWalletTransactions(const uint256& start_bloc
     double progress_current = progress_begin;
     int block_height = start_height;
     const auto stop_fetch{[&] {
-        return fAbortRescan.load() || chain().shutdownRequested() ||
+        return fAbortRescan.load() || m_unloading.load() || chain().shutdownRequested() ||
                (refetch_options.interrupt && refetch_options.interrupt());
     }};
     // The timeout applies to the whole rescan rather than to each block.
@@ -2196,8 +2197,8 @@ CWallet::ScanResult CWallet::ScanForWalletTransactions(const uint256& start_bloc
     } else if (block_height && chain().shutdownRequested()) {
         WalletLogPrintf("Rescan interrupted by shutdown request at block %d. Progress=%f\n", block_height, progress_current);
         result.status = ScanResult::USER_ABORT;
-    } else if (refetch_options.interrupt && refetch_options.interrupt()) {
-        WalletLogPrintf("Rescan interrupted because the client disconnected at block %d. Progress=%f\n", block_height, progress_current);
+    } else if (m_unloading || (refetch_options.interrupt && refetch_options.interrupt())) {
+        WalletLogPrintf("Rescan interrupted because the wallet is unloading or the client disconnected at block %d. Progress=%f\n", block_height, progress_current);
         result.status = ScanResult::USER_ABORT;
     } else {
         WalletLogPrintf("Rescan completed in %15dms\n", Ticks<std::chrono::milliseconds>(reserver.now() - start_time));
