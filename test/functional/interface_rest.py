@@ -230,7 +230,7 @@ class RESTTest (BitcoinTestFramework):
 
         # Check result if block does not exists
         assert_equal(self.test_rest_request(f"/headers/{UNKNOWN_PARAM}", query_params={"count": 1}), [])
-        self.test_rest_request(f"/block/{UNKNOWN_PARAM}", status=404, ret_type=RetType.OBJ)
+        self.test_rest_request(f"/block/{UNKNOWN_PARAM}", status=404, ret_type=RetType.OBJ, query_params={"refetch_blocks": "false"})
 
         # Check result if block is not in the active chain
         self.nodes[0].invalidateblock(bb_hash)

@@ -35,6 +35,8 @@ class PreciousTest(BitcoinTestFramework):
     def set_test_params(self):
         self.setup_clean_chain = True
         self.num_nodes = 3
+        # -refetchblocks=0: getblock probes for blocks unknown to unconnected nodes
+        self.extra_args = [["-refetchblocks=0"]] * self.num_nodes
         self.supports_cli = False
 
     def setup_network(self):

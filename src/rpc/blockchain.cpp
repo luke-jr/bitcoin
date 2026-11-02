@@ -904,7 +904,10 @@ bool MaybeRefetchBlockData(const std::any& context, const uint256& hash, const i
     NodeContext* node{util::AnyPtr<NodeContext>(context)};
     if (!node || !node->chainman) return false;
     const CBlockIndex* blockindex{WITH_LOCK(::cs_main, return node->chainman->m_blockman.LookupBlockIndex(hash))};
-    if (!blockindex) return false;
+    if (!blockindex) {
+        if (!options.enabled || !node->peerman) return false;
+        return node->peerman->EnsureBlockData(hash, options, prune_lock);
+    }
     return MaybeRefetchBlockData(context, *blockindex, options, prune_lock);
 }
 

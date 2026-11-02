@@ -169,7 +169,7 @@ class RawTransactionsTest(BitcoinTestFramework):
             foo = "ZZZ0000000000000000000000000000000000000000000000000000000000000"
             assert_raises_rpc_error(-8, f"parameter 3 must be hexadecimal string (not '{foo}')", self.nodes[n].getrawtransaction, txid=tx, blockhash=foo)
             bar = "0000000000000000000000000000000000000000000000000000000000000000"
-            assert_raises_rpc_error(-5, "Block hash not found", self.nodes[n].getrawtransaction, txid=tx, blockhash=bar)
+            assert_raises_rpc_error(-5, "Block hash not found", self.nodes[n].getrawtransaction, txid=tx, blockhash=bar, options={"refetch_blocks": False})
             # Undo the blocks and verify that "in_active_chain" is false.
             self.nodes[n].invalidateblock(block1)
             gottx = self.nodes[n].getrawtransaction(txid=tx, verbose=True, blockhash=block1)

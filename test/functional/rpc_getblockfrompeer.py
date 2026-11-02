@@ -27,12 +27,12 @@ from test_framework.wallet import MiniWallet
 class GetBlockFromPeerTest(BitcoinTestFramework):
     def set_test_params(self):
         self.num_nodes = 3
-        # -refetchblocks=0 so that getblock on a block that is missing (not
-        # downloaded or pruned) keeps failing rather than transparently
+        # -refetchblocks=0 so that getblock on a block that is missing (unknown,
+        # not downloaded, or pruned) keeps failing rather than transparently
         # fetching it from a peer.
         self.extra_args = [
             ["-refetchblocks=0"],
-            [],
+            ["-refetchblocks=0"],
             ["-fastprune", "-prune=1", "-refetchblocks=0"]
         ]
 
