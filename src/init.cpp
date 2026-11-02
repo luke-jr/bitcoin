@@ -2138,26 +2138,9 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
     // Init indexes
     for (auto index : node.indexes) if (!index->Init()) return false;
 
-    // ********************************************************* Step 9: load wallet
-    for (const auto& client : node.chain_clients) {
-        if (!client->load()) {
-            return false;
-        }
-    }
-
     // ********************************************************* Step 10: data directory maintenance
 
-    // if pruning, perform the initial blockstore prune
-    // after any wallet rescanning has taken place.
-    if (chainman.m_blockman.IsPruneMode()) {
-        if (chainman.m_blockman.m_blockfiles_indexed) {
-            LOCK(cs_main);
-            for (Chainstate* chainstate : chainman.GetAll()) {
-                uiInterface.InitMessage(_("Pruning blockstore…"));
-                chainstate->PruneAndFlush();
-            }
-        }
-    } else {
+    if (!chainman.m_blockman.IsPruneMode()) {
         // Prior to setting NODE_NETWORK, check if we can provide historical blocks.
         if (!WITH_LOCK(chainman.GetMutex(), return chainman.BackgroundSyncInProgress())) {
             LogInfo("Setting NODE_NETWORK in non-prune mode");
@@ -2496,6 +2479,26 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
 
     if (!node.connman->Start(scheduler, connOptions)) {
         return false;
+    }
+
+    // Load wallets after starting networking, since they may need to fetch
+    // historical blocks from peers.
+    for (const auto& client : node.chain_clients) {
+        if (!client->load()) {
+            return false;
+        }
+    }
+
+    // if pruning, perform the initial blockstore prune
+    // after any wallet rescanning has taken place.
+    if (chainman.m_blockman.IsPruneMode()) {
+        if (chainman.m_blockman.m_blockfiles_indexed) {
+            LOCK(cs_main);
+            for (Chainstate* chainstate : chainman.GetAll()) {
+                uiInterface.InitMessage(_("Pruning blockstore…"));
+                chainstate->PruneAndFlush();
+            }
+        }
     }
 
     // ********************************************************* Step 13: finished
