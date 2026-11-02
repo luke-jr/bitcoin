@@ -216,6 +216,24 @@ BOOST_FIXTURE_TEST_CASE(scan_for_wallet_transactions, TestChain100Setup)
     }
 }
 
+BOOST_FIXTURE_TEST_CASE(rescan_from_time_shutdown, TestChain100Setup)
+{
+    CWallet wallet(m_node.chain.get(), "", CreateMockableWalletDatabase());
+    {
+        LOCK(wallet.cs_wallet);
+        LOCK(Assert(m_node.chainman)->GetMutex());
+        wallet.SetLastBlockProcessed(m_node.chainman->ActiveChain().Height(), m_node.chainman->ActiveChain().Tip()->GetBlockHash());
+    }
+    WalletRescanReserver reserver(wallet);
+    BOOST_REQUIRE(reserver.reserve());
+
+    BOOST_REQUIRE(m_node.shutdown_request());
+    const int64_t start_time{WITH_LOCK(cs_main, return m_node.chainman->ActiveChain()[50]->GetBlockTime()) + TIMESTAMP_WINDOW};
+    BOOST_CHECK(!wallet.RescanFromTime(start_time, reserver, /*update=*/true));
+    BOOST_CHECK(!wallet.IsAbortingRescan());
+    BOOST_REQUIRE(m_node.shutdown_signal->reset());
+}
+
 BOOST_FIXTURE_TEST_CASE(importmulti_rescan, TestChain100Setup)
 {
     // Cap last block file size, and mine new block in a new block file.

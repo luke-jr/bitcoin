@@ -89,9 +89,18 @@ static bool GetWalletAddressesForKey(const LegacyScriptPubKeyMan* spk_man, const
 
 static const int64_t TIMESTAMP_MIN = 0;
 
+static int64_t RescanFromTimeOrThrow(CWallet& wallet, const WalletRescanReserver& reserver, int64_t time_begin, bool update)
+{
+    const auto scanned_time{wallet.RescanFromTime(time_begin, reserver, update)};
+    if (!scanned_time) {
+        throw JSONRPCError(RPC_MISC_ERROR, wallet.IsAbortingRescan() ? "Rescan aborted by user." : "Rescan interrupted.");
+    }
+    return *scanned_time;
+}
+
 static void RescanWallet(CWallet& wallet, const WalletRescanReserver& reserver, int64_t time_begin = TIMESTAMP_MIN, bool update = true)
 {
-    int64_t scanned_time = wallet.RescanFromTime(time_begin, reserver, update);
+    int64_t scanned_time = RescanFromTimeOrThrow(wallet, reserver, time_begin, update);
     if (wallet.IsAbortingRescan()) {
         throw JSONRPCError(RPC_MISC_ERROR, "Rescan aborted by user.");
     } else if (scanned_time > time_begin) {
@@ -1499,7 +1508,7 @@ RPCHelpMan importmulti()
         }
     }
     if (fRescan && fRunScan && requests.size()) {
-        int64_t scannedTime = pwallet->RescanFromTime(nLowestTimestamp, reserver, /*update=*/true);
+        int64_t scannedTime = RescanFromTimeOrThrow(*pwallet, reserver, nLowestTimestamp, /*update=*/true);
         pwallet->ResubmitWalletTransactions(/*relay=*/false, /*force=*/true);
 
         if (pwallet->IsAbortingRescan()) {
@@ -1876,7 +1885,7 @@ RPCHelpMan importdescriptors()
 
     // Rescan the blockchain using the lowest timestamp
     if (rescan) {
-        int64_t scanned_time = pwallet->RescanFromTime(lowest_timestamp, reserver, /*update=*/true);
+        int64_t scanned_time = RescanFromTimeOrThrow(*pwallet, reserver, lowest_timestamp, /*update=*/true);
         pwallet->ResubmitWalletTransactions(/*relay=*/false, /*force=*/true);
 
         if (pwallet->IsAbortingRescan()) {
