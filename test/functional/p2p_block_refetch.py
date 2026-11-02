@@ -7,15 +7,15 @@
 A pruned node normally fails requests needing pruned block data. With
 -refetchblocks (default on), the missing blocks are transparently
 re-fetched from suitable peers, stored (until re-pruned), and the request
-completes normally. Covers getblock, getrawtransaction, gettxoutproof, getblockstats, and REST.
+completes normally. Blocks with unknown headers are discovered from peers first. Covers getblock, getrawtransaction, gettxoutproof, getblockstats, and REST.
 """
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import http.client
 import json
 import urllib.parse
 
-from test_framework.blocktools import create_block, create_coinbase
+from test_framework.blocktools import create_block, create_coinbase, create_empty_fork
 from test_framework.messages import (
     CBlock,
     CBlockHeader,
@@ -31,6 +31,7 @@ from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import (
     assert_equal,
     assert_raises_rpc_error,
+    ensure_for,
     get_rpc_proxy,
     reset_http_connection,
     str_to_b64str,
@@ -45,12 +46,26 @@ class RefetchPeer(P2PDataStore):
         super().__init__()
         self.pending = []
         self.withhold = False
+        self.relay_via = None
+        self.header_requests = []
+        self.held_headers = set()
 
     def on_getheaders(self, message):
+        self.header_requests.append(message.hashstop)
+        if message.hashstop in self.held_headers:
+            return
         # Do not announce these blocks through ordinary headers sync.
-        self.send_message(msg_headers([]))
+        if not message.locator.vHave and message.hashstop in self.block_store:
+            self.send_message(msg_headers([CBlockHeader(self.block_store[message.hashstop])]))
+        else:
+            self.send_message(msg_headers([]))
 
     def on_getdata(self, message):
+        if self.relay_via:
+            for inv in message.inv:
+                self.getdata_requests.append(inv.hash)
+                self.relay_via.send_message(msg_block(self.block_store[inv.hash]))
+            return
         if self.withhold:
             self.pending.extend(message.inv)
         else:
@@ -102,7 +117,9 @@ class BlockRefetchTest(BitcoinTestFramework):
         self.test_getblockstats()
         self.test_disabled()
         self.test_shared_request()
+        self.test_header_discovery()
         self.test_limited_peers()
+        self.test_long_header_discovery()
 
     def test_getblock(self):
         node0, node1 = self.nodes
@@ -382,6 +399,140 @@ class BlockRefetchTest(BitcoinTestFramework):
         with p2p_lock:
             peer.block_store = {fork.sha256: fork}
         assert_equal(node0.getblock(fork.hash, 0), fork.serialize().hex())
+        node0.disconnect_p2ps()
+
+    def test_header_discovery(self):
+        node0, node1 = self.nodes
+        self.log.info("Unknown blocks discover missing ancestors before downloading data")
+        peer = node0.add_p2p_connection(RefetchPeer())
+        requested_peer_id = node0.getpeerinfo()[0]["id"]
+        relay = node0.add_p2p_connection(RefetchPeer())
+        blocks = create_empty_fork(node0, fork_length=2)
+        with p2p_lock:
+            peer.block_store = {block.sha256: block for block in blocks}
+            peer.relay_via = relay
+        assert_raises_rpc_error(-5, "Block not found", node0.getblockheader, blocks[-1].hash)
+        assert_equal(node0.getblock(blocks[-1].hash, 0), blocks[-1].serialize().hex())
+        self.log.info("A block delivered by another peer also clears the original in-flight request")
+        requested_peer = next(info for info in node0.getpeerinfo() if info["id"] == requested_peer_id)
+        assert node0.getblockheader(blocks[-1].hash)["height"] not in requested_peer["inflight"]
+        assert_equal(node0.getblock(blocks[0].hash, 0), blocks[0].serialize().hex())
+        self.wait_until(lambda: node0.getbestblockhash() == blocks[-1].hash)
+        with p2p_lock:
+            peer.relay_via = None
+
+        self.log.info("Header discovery still enforces contextual validation")
+        invalid = create_empty_fork(node0, fork_length=1)[0]
+        invalid.nTime += 3 * 60 * 60
+        invalid.solve()
+        with p2p_lock:
+            peer.block_store[invalid.sha256] = invalid
+        assert_raises_rpc_error(-5, "Block not found", node0.getblock, invalid.hash)
+        assert_raises_rpc_error(-5, "Block not found", node0.getblockheader, invalid.hash)
+
+        self.log.info("A waiting header lookup does not prevent another lookup from timing out")
+        unknown1, unknown2 = "11" * 32, "22" * 32
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            rpc1 = get_rpc_proxy(node0.url, node0.index)
+            rpc2 = get_rpc_proxy(node0.url, node0.index)
+            first = executor.submit(rpc1.getblock, unknown1, 0, {"refetch_timeout": 2000})
+            self.wait_until(lambda: int(unknown1, 16) in peer.header_requests)
+            second = executor.submit(rpc2.getblock, unknown2, 0, {"refetch_timeout": 200})
+            assert_raises_rpc_error(-5, "Block not found", second.result, timeout=1)
+            assert_raises_rpc_error(-5, "Block not found", first.result, timeout=5)
+
+        self.log.info("Header discovery and block download share one timeout budget")
+        delayed = create_empty_fork(node0, fork_length=1)[0]
+        delayed.nTime += 5
+        delayed.solve()
+        marker_hash = node1.getblockhash(self.funding_height + 151)
+        marker_block = from_hex(CBlock(), node1.getblock(marker_hash, 0))
+        marker_block.calc_sha256()
+        with p2p_lock:
+            peer.block_store = {delayed.sha256: delayed, marker_block.sha256: marker_block}
+            peer.held_headers.add(delayed.sha256)
+            peer.withhold = True
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            rpc1 = get_rpc_proxy(node0.url, node0.index)
+            rpc2 = get_rpc_proxy(node0.url, node0.index)
+            first = executor.submit(rpc1.getblock, delayed.hash, 0, {"refetch_timeout": 3000})
+            self.wait_until(lambda: delayed.sha256 in peer.header_requests)
+            self.wait_until(lambda: any(command["method"] == "getblock" and command["duration"] >= 1800000 for command in node0.getrpcinfo()["active_commands"]))
+            with p2p_lock:
+                peer.held_headers.clear()
+                peer.send_message(msg_headers([CBlockHeader(delayed)]))
+            self.wait_until(lambda: any(inv.hash == delayed.sha256 for inv in peer.pending), timeout=5)
+            marker = executor.submit(rpc2.getblock, marker_hash, 0, {"refetch_timeout": 2000})
+            self.wait_until(lambda: any(inv.hash == marker_block.sha256 for inv in peer.pending), timeout=5)
+            completed, _ = wait([first, marker], timeout=4, return_when=FIRST_COMPLETED)
+            assert first in completed and marker not in completed
+            assert_raises_rpc_error(-1, "Block not available (not fully downloaded)", first.result)
+            assert_raises_rpc_error(-1, "Block not available (pruned data)", marker.result, timeout=5)
+        node0.disconnect_p2ps()
+
+        self.log.info("Header discovery waits for another peer when the first disconnects")
+        requested = create_empty_fork(node0, fork_length=1)[0]
+        requested.nTime += 17
+        requested.solve()
+        first = node0.add_p2p_connection(RefetchPeer())
+        with p2p_lock:
+            first.block_store[requested.sha256] = requested
+            first.held_headers.add(requested.sha256)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            rpc = get_rpc_proxy(node0.url, node0.index)
+            result = executor.submit(rpc.getblock, requested.hash, 0, {"refetch_timeout": 5000})
+            self.wait_until(lambda: requested.sha256 in first.header_requests, timeout=5)
+            first.peer_disconnect()
+            self.wait_until(lambda: not node0.getpeerinfo())
+            assert not result.done()
+            replacement = RefetchPeer()
+            replacement.block_store[requested.sha256] = requested
+            node0.add_p2p_connection(replacement)
+            assert_equal(result.result(timeout=5), requested.serialize().hex())
+        node0.disconnect_p2ps()
+
+        self.log.info("Header discovery keeps waiting after all connected peers have been tried")
+        requested = create_empty_fork(node0, fork_length=1)[0]
+        requested.nTime += 19
+        requested.solve()
+        first = node0.add_p2p_connection(RefetchPeer())
+        with p2p_lock:
+            first.block_store[requested.sha256] = requested
+            first.held_headers.add(requested.sha256)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            rpc = get_rpc_proxy(node0.url, node0.index)
+            result = executor.submit(rpc.getblock, requested.hash, 0, {"refetch_timeout": 20000})
+            self.wait_until(lambda: requested.sha256 in first.header_requests, timeout=5)
+            ensure_for(duration=10.4, f=lambda: not result.done())
+            replacement = RefetchPeer()
+            replacement.block_store[requested.sha256] = requested
+            node0.add_p2p_connection(replacement)
+            assert_equal(result.result(timeout=5), requested.serialize().hex())
+        node0.disconnect_p2ps()
+
+    def test_long_header_discovery(self):
+        node0 = self.nodes[0]
+        self.log.info("Headers with insufficient work are not accepted")
+        peer = node0.add_p2p_connection(RefetchPeer())
+        old_parent = node0.getblockheader(node0.getblockhash(1))
+        low_work = create_block(int(old_parent["hash"], 16), create_coinbase(2), old_parent["time"] + 17, height=2)
+        low_work.solve()
+        with p2p_lock:
+            peer.block_store[low_work.sha256] = low_work
+        assert_raises_rpc_error(-5, "Block not found", node0.getblock, low_work.hash, 0, {"refetch_timeout": 5000})
+        assert_raises_rpc_error(-5, "Block not found", node0.getblockheader, low_work.hash)
+        with p2p_lock:
+            assert low_work.sha256 not in peer.getdata_requests
+
+        self.log.info("Discover more than one headers message of missing ancestors")
+        base_height = node0.getblockcount()
+        blocks = create_empty_fork(node0, fork_length=4001)
+        with p2p_lock:
+            peer.block_store = {block.sha256: block for block in blocks}
+        assert_raises_rpc_error(-5, "Block not found", node0.getblockheader, blocks[-1].hash)
+        assert_equal(node0.getblock(blocks[-1].hash, 0, {"refetch_timeout": 120000}), blocks[-1].serialize().hex())
+        for offset in (0, 1999, 2000, 3999, 4000):
+            assert_equal(node0.getblockheader(blocks[offset].hash)["height"], base_height + offset + 1)
         node0.disconnect_p2ps()
 
 
