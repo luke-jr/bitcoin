@@ -11,6 +11,7 @@
 #include <util/result.h>
 
 #include <any>
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -45,6 +46,7 @@ class Wallet;
 
 struct BlockRefetchOptions {
     bool enabled{true};
+    std::optional<std::chrono::steady_clock::duration> timeout;
 };
 
 //! Helper for findBlock to selectively return pieces of block data. If block is

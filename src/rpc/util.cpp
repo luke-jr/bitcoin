@@ -33,6 +33,7 @@
 #include <util/translation.h>
 
 #include <algorithm>
+#include <chrono>
 #include <iterator>
 #include <string_view>
 #include <tuple>
@@ -57,6 +58,14 @@ interfaces::BlockRefetchOptions GetBlockRefetchOptions(const std::any& context, 
     if (options.isObject()) {
         const UniValue& enabled{options["refetch_blocks"]};
         if (!enabled.isNull()) result.enabled = enabled.get_bool();
+        const UniValue& timeout{options["refetch_timeout"]};
+        if (!timeout.isNull()) {
+            const int64_t value{timeout.getInt<int64_t>()};
+            if (value < 0) throw JSONRPCError(RPC_INVALID_PARAMETER, "refetch_timeout must be non-negative");
+            const auto max_timeout{std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::time_point::max() - std::chrono::steady_clock::now()).count()};
+            if (value > max_timeout) throw JSONRPCError(RPC_INVALID_PARAMETER, "refetch_timeout is too large");
+            if (value > 0) result.timeout = std::chrono::milliseconds{value};
+        }
     }
     return result;
 }

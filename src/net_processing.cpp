@@ -1969,6 +1969,21 @@ static constexpr auto BLOCK_REFETCH_PEER_TIMEOUT{10s};
 /** Poll interval while waiting for a re-fetched block to be stored. */
 static constexpr auto BLOCK_REFETCH_POLL_INTERVAL{50ms};
 
+static std::optional<SteadyClock::time_point> RefetchDeadline(const std::optional<SteadyClock::duration>& timeout)
+{
+    if (!timeout) return std::nullopt;
+    const auto now{SteadyClock::now()};
+    const auto max_wait{SteadyClock::time_point::max() - now};
+    return now + std::min(*timeout, max_wait);
+}
+
+static void RefetchSleep(const std::optional<SteadyClock::time_point>& deadline)
+{
+    auto delay{std::chrono::duration_cast<SteadyClock::duration>(BLOCK_REFETCH_POLL_INTERVAL)};
+    if (deadline) delay = std::min(delay, std::max(SteadyClock::duration::zero(), *deadline - SteadyClock::now()));
+    if (delay > SteadyClock::duration::zero()) UninterruptibleSleep(std::chrono::ceil<std::chrono::microseconds>(delay));
+}
+
 static std::unique_ptr<interfaces::Handler> MakeRefetchPruneLock(ChainstateManager& chainman, const CBlockIndex& block)
 {
     static std::atomic<uint64_t> next_id{0};
@@ -2057,6 +2072,7 @@ bool PeerManagerImpl::EnsureBlockData(const CBlockIndex& block_index, const inte
     if (WITH_LOCK(cs_main, return (block_index.nStatus & BLOCK_HAVE_DATA) != 0)) return true;
     if (!options.enabled) return false;
 
+    const auto deadline{RefetchDeadline(options.timeout)};
     const uint256& hash{block_index.GetBlockHash()};
     if (hash == m_chainparams.GetConsensus().hashGenesisBlock) {
         // The genesis block is hardcoded, so store it locally instead of fetching it from peers.
@@ -2074,7 +2090,10 @@ bool PeerManagerImpl::EnsureBlockData(const CBlockIndex& block_index, const inte
         }
     })};
 
-    while (!m_chainman.m_interrupt) {
+    const auto interrupted{[&] {
+        return m_chainman.m_interrupt || (deadline && SteadyClock::now() >= *deadline);
+    }};
+    while (!interrupted()) {
         {
             LOCK(cs_main);
             auto& request{m_block_refetches.at(hash)};
@@ -2091,7 +2110,7 @@ bool PeerManagerImpl::EnsureBlockData(const CBlockIndex& block_index, const inte
                 RequestBlockRefetch(block_index, request);
             }
         }
-        UninterruptibleSleep(BLOCK_REFETCH_POLL_INTERVAL);
+        RefetchSleep(deadline);
     }
     LogDebug(BCLog::NET, "Block refetch incomplete for %s\n", hash.ToString());
     prune_lock.reset();
