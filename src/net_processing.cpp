@@ -2058,6 +2058,10 @@ bool PeerManagerImpl::EnsureBlockData(const CBlockIndex& block_index, const inte
     if (!options.enabled) return false;
 
     const uint256& hash{block_index.GetBlockHash()};
+    if (hash == m_chainparams.GetConsensus().hashGenesisBlock) {
+        // The genesis block is hardcoded, so store it locally instead of fetching it from peers.
+        m_chainman.ProcessNewBlock(std::make_shared<const CBlock>(m_chainparams.GenesisBlock()), /*force_processing=*/true, /*min_pow_checked=*/true, /*new_block=*/nullptr);
+    }
     // Concurrent requests for the same block share a single download.
     WITH_LOCK(cs_main, ++m_block_refetches[hash].waiters);
     const auto cleanup{interfaces::MakeCleanupHandler([this, &hash] {
