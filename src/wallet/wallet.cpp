@@ -3580,7 +3580,9 @@ bool CWallet::AttachChain(const std::shared_ptr<CWallet>& walletInstance, interf
         // Technically we could execute the code below in any case, but performing the
         // `while` loop below can make startup very slow, so only check blocks on disk
         // if necessary.
-        if (!refetch_options.enabled && (chain.havePruned() || chain.hasAssumedValidChain())) {
+        // A block filter index lets the rescan skip pruned blocks irrelevant to the wallet.
+        const bool filter_skips_pruned{!walletInstance->IsLegacy() && chain.hasBlockFilterIndex(BlockFilterType::BASIC)};
+        if (!refetch_options.enabled && ((chain.havePruned() && !filter_skips_pruned) || chain.hasAssumedValidChain())) {
             int block_height = *tip_height;
             while (block_height > 0 && chain.haveBlockOnDisk(block_height - 1) && rescan_height != block_height) {
                 --block_height;

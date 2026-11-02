@@ -2,6 +2,7 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <blockfilter.h>
 #include <core_io.h>
 #include <key_io.h>
 #include <policy/rbf.h>
@@ -927,12 +928,15 @@ RPCHelpMan rescanblockchain()
         // We can't rescan unavailable blocks unless they can be re-fetched, stop and throw an error
         if (!refetch_options.enabled && !pwallet->chain().hasBlocks(pwallet->GetLastBlockHash(), start_height, stop_height)) {
             if (pwallet->chain().havePruned() && pwallet->chain().getPruneHeight() >= start_height) {
-                throw JSONRPCError(RPC_MISC_ERROR, "Can't rescan beyond pruned data. Use RPC call getblockchaininfo to determine your pruned height.");
-            }
-            if (pwallet->chain().hasAssumedValidChain()) {
+                // A block filter index lets the rescan skip pruned blocks irrelevant to the wallet.
+                if (pwallet->IsLegacy() || !pwallet->chain().hasBlockFilterIndex(BlockFilterType::BASIC)) {
+                    throw JSONRPCError(RPC_MISC_ERROR, "Can't rescan beyond pruned data. Use RPC call getblockchaininfo to determine your pruned height.");
+                }
+            } else if (pwallet->chain().hasAssumedValidChain()) {
                 throw JSONRPCError(RPC_MISC_ERROR, "Failed to rescan unavailable blocks likely due to an in-progress assumeutxo background sync. Check logs or getchainstates RPC for assumeutxo background sync progress and try again later.");
+            } else {
+                throw JSONRPCError(RPC_MISC_ERROR, "Failed to rescan unavailable blocks, potentially caused by data corruption. If the issue persists you may want to reindex (see -reindex option).");
             }
-            throw JSONRPCError(RPC_MISC_ERROR, "Failed to rescan unavailable blocks, potentially caused by data corruption. If the issue persists you may want to reindex (see -reindex option).");
         }
 
         CHECK_NONFATAL(pwallet->chain().findAncestorByHeight(pwallet->GetLastBlockHash(), start_height, FoundBlock().hash(start_block)));
