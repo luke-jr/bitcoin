@@ -33,6 +33,7 @@ struct event_base;
 class CService;
 class HTTPRequest;
 class HTTPConnectionState;
+struct HTTPProbeState;
 
 /** Initialize HTTP server.
  * Call this before RegisterHTTPHandler or EventBase().
@@ -75,6 +76,8 @@ private:
     struct evhttp_request* req;
     const util::SignalInterrupt& m_interrupt;
     std::shared_ptr<HTTPConnectionState> m_connection;
+    std::shared_ptr<HTTPProbeState> m_probe;
+    const bool m_can_probe;
     bool replySent;
 
 public:

@@ -20,6 +20,7 @@
 #include <util/threadnames.h>
 #include <util/translation.h>
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -28,6 +29,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 
 #include <sys/types.h>
@@ -161,7 +163,7 @@ public:
         DISCONNECTED,
     };
 
-    explicit HTTPConnectionState(SOCKET socket) : m_socket(socket) {}
+    HTTPConnectionState(evhttp_connection* connection, SOCKET socket) : m_connection(connection), m_socket(socket) {}
 
     ClientStatus GetClientStatus() const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex)
     {
@@ -173,14 +175,72 @@ public:
         char byte;
         const auto result{recv(m_socket, &byte, sizeof(byte), MSG_PEEK)};
         if (result > 0) return ClientStatus::CONNECTED;
-        // The client may have only shut down its sending side and still await a response.
-        if (result == 0) return ClientStatus::READ_CLOSED;
+        if (result == 0) {
+            // After a FIN, recv() can continue returning EOF even if a probe
+            // subsequently caused a reset.
+#ifdef __linux__
+            tcp_info info{};
+            socklen_t info_size{sizeof(info)};
+            if (getsockopt(m_socket, IPPROTO_TCP, TCP_INFO, &info, &info_size) == 0 &&
+                info_size >= sizeof(info.tcpi_state) && info.tcpi_state == TCP_CLOSE) {
+                m_disconnected = true;
+                return ClientStatus::DISCONNECTED;
+            }
+#endif
+            int socket_error{0};
+            socklen_t error_size{sizeof(socket_error)};
+            if (getsockopt(m_socket, SOL_SOCKET, SO_ERROR, (sockopt_arg_type)&socket_error, &error_size) == 0) {
+                if (socket_error != 0) {
+                    LogDebug(BCLog::HTTP, "Error checking HTTP client connection: %s\n", NetworkErrorString(socket_error));
+                    m_disconnected = true;
+                    return ClientStatus::DISCONNECTED;
+                }
+            } else {
+                LogDebug(BCLog::HTTP, "Unable to check HTTP socket error: %s\n", NetworkErrorString(WSAGetLastError()));
+            }
+            return ClientStatus::READ_CLOSED;
+        }
         const int error{WSAGetLastError()};
         if (error == WSAEAGAIN) return ClientStatus::CONNECTED;
         if (error == WSAEWOULDBLOCK || error == WSAEINTR || error == WSAEINPROGRESS) return ClientStatus::CONNECTED;
         LogDebug(BCLog::HTTP, "Error checking HTTP client connection: %s\n", NetworkErrorString(error));
         m_disconnected = true;
         return ClientStatus::DISCONNECTED;
+    }
+
+    void SendDisconnectProbe() EXCLUSIVE_LOCKS_REQUIRED(!m_mutex)
+    {
+        LOCK(m_mutex);
+        if (m_disconnected) return;
+        auto* bev{Assert(evhttp_connection_get_bufferevent(m_connection))};
+        bufferevent_data_cb read_cb;
+        bufferevent_data_cb write_cb;
+        bufferevent_event_cb event_cb;
+        void* cb_arg;
+        bufferevent_getcb(bev, &read_cb, &write_cb, &event_cb, &cb_arg);
+        // The existing write callback can complete a prior libevent response.
+        // evhttp_send_reply restores the correct callback for the final reply.
+        bufferevent_setcb(bev, read_cb, nullptr, event_cb, cb_arg);
+        if (bufferevent_disable(bev, EV_READ) != 0) {
+            LogWarning("Unable to disable HTTP reads after client EOF\n");
+        }
+        static constexpr std::string_view probe{"HTTP/1.1 100 Continue\r\n\r\n"};
+        if (bufferevent_write(bev, probe.data(), probe.size()) != 0) {
+            bufferevent_setcb(bev, read_cb, write_cb, event_cb, cb_arg);
+            LogWarning("Unable to queue HTTP disconnect probe\n");
+        } else if (bufferevent_enable(bev, EV_WRITE) != 0) {
+            LogWarning("Unable to send HTTP disconnect probe\n");
+        }
+    }
+
+    void DisableReads() EXCLUSIVE_LOCKS_REQUIRED(!m_mutex)
+    {
+        LOCK(m_mutex);
+        if (m_disconnected) return;
+        auto* bev{Assert(evhttp_connection_get_bufferevent(m_connection))};
+        if (bufferevent_disable(bev, EV_READ) != 0) {
+            LogWarning("Unable to disable HTTP reads after client EOF\n");
+        }
     }
 
     void MarkDisconnected() EXCLUSIVE_LOCKS_REQUIRED(!m_mutex)
@@ -190,9 +250,16 @@ public:
     }
 
 private:
+    evhttp_connection* const m_connection;
     const SOCKET m_socket;
     mutable Mutex m_mutex;
     mutable bool m_disconnected GUARDED_BY(m_mutex){false};
+};
+
+struct HTTPProbeState {
+    std::atomic<bool> requested{false};
+    std::atomic<bool> active{true};
+    std::atomic<bool> read_closed{false};
 };
 
 /**
@@ -227,7 +294,7 @@ public:
             auto* bev{Assert(evhttp_connection_get_bufferevent(conn))};
             const SOCKET socket{static_cast<SOCKET>(bufferevent_getfd(bev))};
             Assert(socket != INVALID_SOCKET);
-            requests.connection = std::make_shared<HTTPConnectionState>(socket);
+            requests.connection = std::make_shared<HTTPConnectionState>(conn, socket);
         }
         ++requests.count;
         return requests.connection;
@@ -759,13 +826,25 @@ HTTPRequest::HTTPRequest(struct evhttp_request* _req, const util::SignalInterrup
     : req(_req),
       m_interrupt(interrupt),
       m_connection(std::move(connection)),
+      m_probe(std::make_shared<HTTPProbeState>()),
+      m_can_probe(_req->major == 1 && _req->minor >= 1),
       replySent(_replySent)
 {
 }
 
 bool HTTPRequest::ClientDisconnected() const
 {
-    return m_connection->GetClientStatus() == HTTPConnectionState::ClientStatus::DISCONNECTED;
+    const auto status{m_connection->GetClientStatus()};
+    if (status == HTTPConnectionState::ClientStatus::READ_CLOSED) {
+        m_probe->read_closed = true;
+        if (m_can_probe && !m_probe->requested.exchange(true)) {
+            auto* ev{new HTTPEvent(eventBase, true, [connection = m_connection, probe = m_probe] {
+                if (probe->active.load()) connection->SendDisconnectProbe();
+            })};
+            ev->trigger(nullptr);
+        }
+    }
+    return status == HTTPConnectionState::ClientStatus::DISCONNECTED;
 }
 
 HTTPRequest::~HTTPRequest()
@@ -824,6 +903,7 @@ void HTTPRequest::WriteHeader(const std::string& hdr, const std::string& value)
 void HTTPRequest::WriteReply(int nStatus, std::span<const std::byte> reply)
 {
     assert(!replySent && req);
+    m_probe->active = false;
     if (m_interrupt) {
         WriteHeader("Connection", "close");
     }
@@ -832,11 +912,14 @@ void HTTPRequest::WriteReply(int nStatus, std::span<const std::byte> reply)
     assert(evb);
     evbuffer_add(evb, reply.data(), reply.size());
     auto req_copy = req;
-    HTTPEvent* ev = new HTTPEvent(eventBase, true, [req_copy, nStatus]{
+    HTTPEvent* ev = new HTTPEvent(eventBase, true, [req_copy, nStatus, connection = m_connection, probe = m_probe] {
         evhttp_send_reply(req_copy, nStatus, nullptr, nullptr);
-        // Re-enable reading from the socket. This is the second part of the libevent
-        // workaround above.
-        if (event_get_version_number() >= 0x02010600 && event_get_version_number() < 0x02010900) {
+        if (probe->read_closed) {
+            // libevent enables reads when sending a reply, but EOF on a
+            // half-closed connection must not prevent the response being sent.
+            connection->DisableReads();
+        } else if (event_get_version_number() >= 0x02010600 && event_get_version_number() < 0x02010900) {
+            // Re-enable reads for the libevent workaround above.
             evhttp_connection* conn = evhttp_request_get_connection(req_copy);
             if (conn) {
                 bufferevent* bev = evhttp_connection_get_bufferevent(conn);
