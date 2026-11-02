@@ -21,6 +21,7 @@ from test_framework.util import (
     assert_equal,
     assert_raises_rpc_error,
 )
+from test_framework.wallet import MiniWallet
 
 
 class GetBlockFromPeerTest(BitcoinTestFramework):
@@ -206,6 +207,20 @@ class GetBlockFromPeerTest(BitcoinTestFramework):
         assert_equal(pruneheight, highest_pruned_block_num)
         # and check that the re-fetched block file is now pruned
         assert_raises_rpc_error(-1, "Block not available (pruned data)", pruned_node.getblock, pruned_block)
+
+        self.log.info("getrawtransaction omits prevouts for a fetched block without undo data")
+        wallet = MiniWallet(self.nodes[0])
+        self.generate(wallet, 101, sync_fun=self.no_op)
+        txid = wallet.send_self_transfer(from_node=self.nodes[0])["txid"]
+        tx_block = self.generate(self.nodes[0], 1, sync_fun=self.no_op)[0]
+        self.generate(self.nodes[0], 600, sync_fun=self.no_op)
+        self.sync_blocks([self.nodes[0], pruned_node])
+        pruned_node.pruneblockchain(self.nodes[0].getblock(tx_block)["height"] + 300)
+        assert_raises_rpc_error(-1, "Block not available (pruned data)", pruned_node.getblock, tx_block)
+        assert_equal(pruned_node.getblockfrompeer(tx_block, pruned_node_peer_0_id), {})
+        self.wait_until(lambda: self.check_for_block(node=2, hash=tx_block), timeout=5)
+        tx = pruned_node.getrawtransaction(txid, 2, tx_block)
+        assert "fee" not in tx and "prevout" not in tx["vin"][0]
 
 
 if __name__ == '__main__':
