@@ -1092,7 +1092,7 @@ static RPCHelpMan getblock()
 
     int verbosity{ParseVerbosity(request.params[1], /*default_verbosity=*/1, /*allow_bool=*/true)};
 
-    const auto refetch_options{GetBlockRefetchOptions(request.context, request.params[2], /*method_default=*/true)};
+    const auto refetch_options{GetBlockRefetchOptions(request.context, request.params[2], /*method_default=*/true, request.client_disconnected)};
     std::unique_ptr<interfaces::Handler> prune_lock;
     MaybeRefetchBlockData(request.context, hash, refetch_options, prune_lock);
 

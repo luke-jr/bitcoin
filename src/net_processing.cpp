@@ -2091,7 +2091,8 @@ bool PeerManagerImpl::EnsureBlockData(const CBlockIndex& block_index, const inte
     })};
 
     const auto interrupted{[&] {
-        return m_chainman.m_interrupt || (deadline && SteadyClock::now() >= *deadline);
+        return m_chainman.m_interrupt || (options.interrupt && options.interrupt()) ||
+               (deadline && SteadyClock::now() >= *deadline);
     }};
     while (!interrupted()) {
         {

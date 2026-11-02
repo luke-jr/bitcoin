@@ -72,7 +72,7 @@ struct BlockRefetchOptions;
 }
 
 //! Parse refetch options, applying the per-method and -refetchblocks defaults.
-interfaces::BlockRefetchOptions GetBlockRefetchOptions(const std::any& context, const UniValue& options, bool method_default);
+interfaces::BlockRefetchOptions GetBlockRefetchOptions(const std::any& context, const UniValue& options, bool method_default, std::function<bool()> interrupt = {});
 
 /**
  * Gets all existing output types formatted for RPC help sections.

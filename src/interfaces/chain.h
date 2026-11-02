@@ -47,6 +47,7 @@ class Wallet;
 struct BlockRefetchOptions {
     bool enabled{true};
     std::optional<std::chrono::steady_clock::duration> timeout;
+    std::function<bool()> interrupt;
 };
 
 //! Helper for findBlock to selectively return pieces of block data. If block is

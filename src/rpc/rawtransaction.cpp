@@ -373,7 +373,7 @@ static RPCHelpMan getrawtransaction()
     std::unique_ptr<interfaces::Handler> prune_lock;
     if (!request.params[2].isNull()) {
         uint256 blockhash = ParseHashV(request.params[2], "parameter 3");
-        const auto refetch_options{GetBlockRefetchOptions(request.context, request.params[3], /*method_default=*/true)};
+        const auto refetch_options{GetBlockRefetchOptions(request.context, request.params[3], /*method_default=*/true, request.client_disconnected)};
         MaybeRefetchBlockData(request.context, blockhash, refetch_options, prune_lock);
 
         LOCK(cs_main);

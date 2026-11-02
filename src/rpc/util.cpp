@@ -50,7 +50,7 @@ using util::TrimString;
 const std::string UNIX_EPOCH_TIME = "UNIX epoch time";
 const std::string EXAMPLE_ADDRESS[2] = {"bc1q09vm5lfy0j5reeulh4x5752q25uqqvz34hufdl", "bc1q02ad21edsxd23d32dfgqqsz4vv4nmtfzuklhy3"};
 
-interfaces::BlockRefetchOptions GetBlockRefetchOptions(const std::any& context, const UniValue& options, bool method_default)
+interfaces::BlockRefetchOptions GetBlockRefetchOptions(const std::any& context, const UniValue& options, bool method_default, std::function<bool()> interrupt)
 {
     const node::NodeContext* node{util::AnyPtr<node::NodeContext>(context)};
     interfaces::BlockRefetchOptions result;
@@ -67,6 +67,7 @@ interfaces::BlockRefetchOptions GetBlockRefetchOptions(const std::any& context, 
             if (value > 0) result.timeout = std::chrono::milliseconds{value};
         }
     }
+    result.interrupt = std::move(interrupt);
     return result;
 }
 
