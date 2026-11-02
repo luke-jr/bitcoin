@@ -6,7 +6,10 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
+import http.client
+import json
 import shutil
+import urllib.parse
 
 from test_framework.descriptors import descsum_create
 from test_framework.script_util import key_to_p2wpkh_script
@@ -16,6 +19,8 @@ from test_framework.util import (
     assert_raises_rpc_error,
     get_rpc_proxy,
     p2p_port,
+    reset_http_connection,
+    str_to_b64str,
 )
 from test_framework.wallet import MiniWallet
 from test_framework.wallet_util import generate_keypair
@@ -60,7 +65,10 @@ class WalletBlockRefetchTest(BitcoinTestFramework):
         node0.pruneblockchain(500)
         assert node0.getblockchaininfo()["pruneheight"] > self.funding_height + 10
 
+        # Re-fetched blocks are stored alongside recent blocks, so they stay
+        # available: run tests needing specific pruned blocks first.
         self.test_rescanblockchain()
+        self.test_load_options()
         self.test_import_rescan()
         self.test_load_wallet()
 
@@ -85,6 +93,9 @@ class WalletBlockRefetchTest(BitcoinTestFramework):
         assert_equal(wallet.importdescriptors([{"desc": descsum_create(f"wpkh({self.privkey})"), "timestamp": "now"}])[0]["success"], True)
         assert_equal(wallet.getbalance(), 0)
         return wallet
+
+    def refetch_prune_locks(self, node):
+        return [lock for lock in node.listprunelocks()["prune_locks"] if lock["desc"] == "Block refetch in progress"]
 
     def test_rescanblockchain(self):
         node0, node1 = self.nodes
@@ -156,6 +167,39 @@ class WalletBlockRefetchTest(BitcoinTestFramework):
         node0.unloadwallet("load")
         node0.unloadwallet("restored")
         self.disconnect_nodes(0, 1)
+
+    def test_load_options(self):
+        node0 = self.nodes[0]
+        self.log.info("Wallet loads and restores without refetching fail and leave the wallet unloaded")
+        self.copy_old_wallet(node0, "noload")
+        assert_raises_rpc_error(-4, "last wallet synchronisation goes beyond pruned data", node0.loadwallet, "noload", {"refetch_blocks": False})
+        assert "noload" not in node0.listwallets()
+        assert_raises_rpc_error(-4, "last wallet synchronisation goes beyond pruned data", node0.restorewallet, "norestore", self.old_backup, {"refetch_blocks": False})
+        assert "norestore" not in node0.listwallets()
+
+        self.log.info("Wallet loads fail once their refetch timeout expires")
+        assert_raises_rpc_error(-4, "Failed to rescan the wallet during initialization", node0.loadwallet, "noload", {"refetch_timeout": 500})
+        assert "noload" not in node0.listwallets()
+
+        self.log.info("Closing or resetting the connection during a wallet load leaves it unloaded")
+        url = urllib.parse.urlparse(node0.url)
+        authpair = f'{url.username}:{url.password}'
+
+        def active_loadwallet():
+            return any(command["method"] == "loadwallet" for command in node0.getrpcinfo()["active_commands"])
+
+        for reset in (False, True):
+            conn = http.client.HTTPConnection(url.hostname, url.port)
+            conn.request('POST', '/', json.dumps({"method": "loadwallet", "params": ["noload", {"load_on_startup": False}]}),
+                         {"Authorization": f"Basic {str_to_b64str(authpair)}"})
+            self.wait_until(active_loadwallet, timeout=5)
+            self.wait_until(lambda: self.refetch_prune_locks(node0), timeout=5)
+            if reset:
+                reset_http_connection(conn)
+            else:
+                conn.close()
+            self.wait_until(lambda: not active_loadwallet(), timeout=5)
+            assert "noload" not in node0.listwallets()
 
 
 if __name__ == '__main__':

@@ -54,6 +54,36 @@ class WalletStartupTest(BitcoinTestFramework):
         # Reset directory permissions for cleanup
         dir_path.chmod(original_dir_perms)
 
+    def test_refetch_option_compatibility(self, node):
+        self.log.info("Test legacy and options-object load_on_startup parameters")
+        baseline = set(node.listwallets())
+        node.createwallet(wallet_name="compat_source", load_on_startup=False)
+        backup = node.datadir_path / "compat_source.bak"
+        node.get_wallet_rpc("compat_source").backupwallet(backup)
+        node.unloadwallet("compat_source", False)
+
+        load_names = ["compat_load_positional", "compat_load_named", "compat_load_object"]
+        for name in load_names:
+            node.createwallet(wallet_name=name, load_on_startup=False)
+            node.unloadwallet(name, False)
+        node.loadwallet(load_names[0], True)
+        node.loadwallet(filename=load_names[1], load_on_startup=True)
+        node.loadwallet(load_names[2], {"load_on_startup": True, "refetch_blocks": False})
+
+        restore_names = ["compat_restore_positional", "compat_restore_named", "compat_restore_object"]
+        node.restorewallet(restore_names[0], backup, True)
+        node.restorewallet(wallet_name=restore_names[1], backup_file=backup, load_on_startup=True)
+        node.restorewallet(restore_names[2], backup, {"load_on_startup": True, "refetch_blocks": False})
+
+        wallet = node.get_wallet_rpc(load_names[0])
+        assert_equal(wallet.rescanblockchain(0, 0, {"refetch_blocks": False}), {"start_height": 0, "stop_height": 0})
+        assert_equal(wallet.rescanblockchain(start_height=0, stop_height=0, refetch_blocks=False), {"start_height": 0, "stop_height": 0})
+
+        self.restart_node(0)
+        assert_equal(set(node.listwallets()), baseline | set(load_names + restore_names))
+        for name in load_names + restore_names:
+            node.unloadwallet(name, False)
+
     def run_test(self):
         self.log.info('Should start without any wallets')
         assert_equal(self.nodes[0].listwallets(), [])
@@ -84,6 +114,7 @@ class WalletStartupTest(BitcoinTestFramework):
         assert_equal(set(self.nodes[0].listwallets()), set(('w2', 'w3')))
 
         self.test_load_unwritable_wallet(self.nodes[0])
+        self.test_refetch_option_compatibility(self.nodes[0])
 
 if __name__ == '__main__':
     WalletStartupTest(__file__).main()
