@@ -13,6 +13,7 @@ completes normally. Blocks with unknown headers are discovered from peers first.
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import http.client
 import json
+import time
 import urllib.parse
 
 from test_framework.blocktools import create_block, create_coinbase, create_empty_fork
@@ -468,6 +469,42 @@ class BlockRefetchTest(BitcoinTestFramework):
             assert first in completed and marker not in completed
             assert_raises_rpc_error(-1, "Block not available (not fully downloaded)", first.result)
             assert_raises_rpc_error(-1, "Block not available (pruned data)", marker.result, timeout=5)
+
+        self.log.info("Block statistics discover unknown blocks when refetching is enabled")
+        stats_block = create_empty_fork(node0, fork_length=1)[0]
+        stats_block.nTime += 7
+        stats_block.solve()
+        with p2p_lock:
+            peer.block_store = {stats_block.sha256: stats_block}
+            peer.withhold = False
+            peer.pending.clear()
+        assert_raises_rpc_error(-5, "Block not found", node0.getblockstats, stats_block.hash, ["txs"])
+        with p2p_lock:
+            assert stats_block.sha256 not in peer.header_requests
+        assert_equal(node0.getblockstats(stats_block.hash, ["txs"], {"refetch_blocks": True})["txs"], 1)
+
+        self.log.info("Block statistics do not restart the fetch timeout after header discovery")
+        delayed = create_empty_fork(node0, fork_length=1)[0]
+        delayed.nTime += 9
+        delayed.solve()
+        with p2p_lock:
+            peer.block_store = {delayed.sha256: delayed}
+            peer.held_headers.add(delayed.sha256)
+            peer.withhold = True
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            rpc = get_rpc_proxy(node0.url, node0.index)
+            start = time.time()
+            stats = executor.submit(rpc.getblockstats, delayed.hash, ["txs"], {"refetch_blocks": True, "refetch_timeout": 3000})
+            self.wait_until(lambda: any(command["method"] == "getblockstats" and command["duration"] >= 1800000 for command in node0.getrpcinfo()["active_commands"]))
+            with p2p_lock:
+                peer.held_headers.clear()
+                peer.send_message(msg_headers([CBlockHeader(delayed)]))
+            self.wait_until(lambda: any(inv.hash == delayed.sha256 for inv in peer.pending), timeout=5)
+            assert_raises_rpc_error(-1, "Block not available (not fully downloaded)", stats.result, timeout=5)
+            assert time.time() - start < 4.5
+        with p2p_lock:
+            peer.pending.clear()
+            peer.withhold = False
         node0.disconnect_p2ps()
 
         self.log.info("Header discovery waits for another peer when the first disconnects")
