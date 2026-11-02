@@ -515,6 +515,8 @@ public:
         EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
     bool EnsureBlockData(const uint256& hash, const interfaces::BlockRefetchOptions& options, std::unique_ptr<interfaces::Handler>& prune_lock) override
         EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
+    bool EnsureBlockData(std::span<const CBlockIndex* const> blocks, const interfaces::BlockRefetchOptions& options, std::unique_ptr<interfaces::Handler>& prune_lock) override
+        EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
     bool GetNodeStateStats(NodeId nodeid, CNodeStateStats& stats) const override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
     std::vector<TxOrphanage::OrphanTxBase> GetOrphanTransactions() override EXCLUSIVE_LOCKS_REQUIRED(!m_tx_download_mutex);
     PeerManagerInfo GetInfo() const override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
@@ -549,7 +551,7 @@ private:
     std::condition_variable_any m_header_response_cv;
     std::optional<std::pair<NodeId, uint256>> m_requested_header GUARDED_BY(m_header_response_mutex);
     std::optional<CBlockHeader> m_header_response GUARDED_BY(m_header_response_mutex);
-    void RequestBlockRefetch(const CBlockIndex& block, BlockRefetchRequest& request) EXCLUSIVE_LOCKS_REQUIRED(cs_main, !m_peer_mutex);
+    bool RequestBlockRefetch(const CBlockIndex& block, BlockRefetchRequest& request, bool start_new) EXCLUSIVE_LOCKS_REQUIRED(cs_main, !m_peer_mutex);
     /** Consider evicting an outbound peer based on the amount of time they've been behind our tip */
     void ConsiderEviction(CNode& pto, Peer& peer, std::chrono::seconds time_in_seconds) EXCLUSIVE_LOCKS_REQUIRED(cs_main, g_msgproc_mutex);
 
@@ -1995,14 +1997,22 @@ static void RefetchSleep(const std::optional<SteadyClock::time_point>& deadline)
     if (delay > SteadyClock::duration::zero()) UninterruptibleSleep(std::chrono::ceil<std::chrono::microseconds>(delay));
 }
 
-static std::unique_ptr<interfaces::Handler> MakeRefetchPruneLock(ChainstateManager& chainman, const CBlockIndex& block)
+static std::unique_ptr<interfaces::Handler> MakeRefetchPruneLock(ChainstateManager& chainman, std::span<const CBlockIndex* const> blocks)
 {
+    if (blocks.empty()) return {};
+    int height_first{blocks.front()->nHeight};
+    int height_last{height_first};
+    for (const CBlockIndex* block : blocks) {
+        height_first = std::min(height_first, block->nHeight);
+        height_last = std::max(height_last, block->nHeight);
+    }
+
     static std::atomic<uint64_t> next_id{0};
     const std::string name{"refetch-" + util::ToString(next_id++)};
     node::PruneLockInfo lock_info;
     lock_info.desc = "Block refetch in progress";
-    lock_info.height_first = block.nHeight;
-    lock_info.height_last = block.nHeight;
+    lock_info.height_first = height_first;
+    lock_info.height_last = height_last;
     lock_info.temporary = true;
     {
         LOCK(cs_main);
@@ -2042,62 +2052,84 @@ NodeId PeerManagerImpl::BlockRefetchPeer(const CBlockIndex* block, const std::se
     return candidate;
 }
 
-void PeerManagerImpl::RequestBlockRefetch(const CBlockIndex& block, BlockRefetchRequest& request)
+bool PeerManagerImpl::RequestBlockRefetch(const CBlockIndex& block, BlockRefetchRequest& request, bool start_new)
 {
     AssertLockHeld(cs_main);
     const auto now{std::chrono::steady_clock::now()};
     const uint256& hash{block.GetBlockHash()};
     // Keep waiting unless the peer timed out or no longer has the request (e.g. it disconnected).
-    if (request.peer && now < request.retry && IsBlockRequestedFromPeer(hash, *request.peer)) return;
+    if (request.peer && now < request.retry && IsBlockRequestedFromPeer(hash, *request.peer)) return true;
     if (request.peer) {
         RemoveBlockRequest(hash, *request.peer);
         request.peer.reset();
     }
     // Share existing downloads instead of stealing their in-flight state.
-    if (IsBlockRequested(hash)) return;
+    if (IsBlockRequested(hash)) return true;
+    if (!start_new) return false;
     const NodeId candidate{BlockRefetchPeer(&block, request.tried)};
     if (candidate == -1) {
         if (BlockRefetchPeer(&block, request.tried, /*include_busy=*/true) == -1) request.tried.clear();
-        return;
+        return false;
     }
     request.tried.insert(candidate);
     if (const auto err{FetchBlock(candidate, hash, &block)}) {
         LogDebug(BCLog::NET, "Cannot re-fetch block %s from peer=%d: %s\n", hash.ToString(), candidate, *err);
         RemoveBlockRequest(hash, candidate);
-        return;
+        return false;
     }
     request.retry = now + BLOCK_REFETCH_PEER_TIMEOUT;
     request.peer = candidate;
+    return true;
 }
 
 bool PeerManagerImpl::EnsureBlockData(const CBlockIndex& block_index, const interfaces::BlockRefetchOptions& options, std::unique_ptr<interfaces::Handler>& prune_lock)
 {
+    const CBlockIndex* blocks[]{&block_index};
+    return EnsureBlockData(blocks, options, prune_lock);
+}
+
+bool PeerManagerImpl::EnsureBlockData(std::span<const CBlockIndex* const> blocks, const interfaces::BlockRefetchOptions& options, std::unique_ptr<interfaces::Handler>& prune_lock)
+{
     AssertLockNotHeld(cs_main);
     auto previous_prune_lock{std::move(prune_lock)};
-    if (options.enabled) {
-        prune_lock = MakeRefetchPruneLock(m_chainman, block_index);
+    std::vector<const CBlockIndex*> requests;
+    for (const auto* block : blocks) {
+        if (!block) return false;
+        if (std::ranges::find(requests, block) == requests.end()) requests.push_back(block);
+    }
+    if (options.enabled && !blocks.empty()) {
+        prune_lock = MakeRefetchPruneLock(m_chainman, blocks);
         if (!prune_lock) return false;
     }
     previous_prune_lock.reset();
 
-    if (WITH_LOCK(cs_main, return (block_index.nStatus & BLOCK_HAVE_DATA) != 0)) return true;
+    const auto have_all{[&]() EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+        return std::ranges::all_of(requests, [](const CBlockIndex* block) { return (block->nStatus & BLOCK_HAVE_DATA) != 0; });
+    }};
+    if (WITH_LOCK(cs_main, return have_all())) return true;
     if (!options.enabled) return false;
 
     const auto deadline{RefetchDeadline(options.timeout)};
-    const uint256& hash{block_index.GetBlockHash()};
-    if (hash == m_chainparams.GetConsensus().hashGenesisBlock) {
-        // The genesis block is hardcoded, so store it locally instead of fetching it from peers.
-        m_chainman.ProcessNewBlock(std::make_shared<const CBlock>(m_chainparams.GenesisBlock()), /*force_processing=*/true, /*min_pow_checked=*/true, /*new_block=*/nullptr);
+    for (const auto* block : requests) {
+        if (block->GetBlockHash() == m_chainparams.GetConsensus().hashGenesisBlock && !WITH_LOCK(cs_main, return block->nStatus & BLOCK_HAVE_DATA)) {
+            // The genesis block is hardcoded, so store it locally instead of fetching it from peers.
+            m_chainman.ProcessNewBlock(std::make_shared<const CBlock>(m_chainparams.GenesisBlock()), /*force_processing=*/true, /*min_pow_checked=*/true, /*new_block=*/nullptr);
+        }
     }
     // Concurrent requests for the same block share a single download.
-    WITH_LOCK(cs_main, ++m_block_refetches[hash].waiters);
-    const auto cleanup{interfaces::MakeCleanupHandler([this, &hash] {
+    {
         LOCK(cs_main);
-        const auto it{m_block_refetches.find(hash)};
-        assert(it != m_block_refetches.end() && it->second.waiters > 0);
-        if (--it->second.waiters == 0) {
-            if (it->second.peer) RemoveBlockRequest(hash, *it->second.peer);
-            m_block_refetches.erase(it);
+        for (const auto* block : requests) ++m_block_refetches[block->GetBlockHash()].waiters;
+    }
+    const auto cleanup{interfaces::MakeCleanupHandler([this, &requests] {
+        LOCK(cs_main);
+        for (const auto* block : requests) {
+            const auto it{m_block_refetches.find(block->GetBlockHash())};
+            assert(it != m_block_refetches.end() && it->second.waiters > 0);
+            if (--it->second.waiters == 0) {
+                if (it->second.peer) RemoveBlockRequest(block->GetBlockHash(), *it->second.peer);
+                m_block_refetches.erase(it);
+            }
         }
     })};
 
@@ -2108,23 +2140,34 @@ bool PeerManagerImpl::EnsureBlockData(const CBlockIndex& block_index, const inte
     while (!interrupted()) {
         {
             LOCK(cs_main);
-            auto& request{m_block_refetches.at(hash)};
-            if (block_index.nStatus & BLOCK_HAVE_DATA) {
-                if (request.peer) {
-                    LogDebug(BCLog::NET, "Re-fetched block %s from peer=%d\n", hash.ToString(), *request.peer);
-                    RemoveBlockRequest(hash, *request.peer);
-                    request.peer.reset();
+            bool complete{true};
+            bool invalid{false};
+            size_t outstanding{0};
+            for (const auto* block : requests) {
+                const uint256& hash{block->GetBlockHash()};
+                auto& request{m_block_refetches.at(hash)};
+                if (block->nStatus & BLOCK_HAVE_DATA) {
+                    if (request.peer) {
+                        LogDebug(BCLog::NET, "Re-fetched block %s from peer=%d\n", hash.ToString(), *request.peer);
+                        RemoveBlockRequest(hash, *request.peer);
+                        request.peer.reset();
+                    }
+                    continue;
                 }
-                return true;
+                complete = false;
+                if (m_chainman.m_blockman.LoadingBlocks()) continue;
+                if (!block->IsValid(BLOCK_VALID_TREE)) {
+                    invalid = true;
+                    break;
+                }
+                if (RequestBlockRefetch(*block, request, /*start_new=*/outstanding < MAX_BLOCKS_IN_TRANSIT_PER_PEER)) ++outstanding;
             }
-            if (!m_chainman.m_blockman.LoadingBlocks()) {
-                if (!block_index.IsValid(BLOCK_VALID_TREE)) break;
-                RequestBlockRefetch(block_index, request);
-            }
+            if (complete) return true;
+            if (invalid) break;
         }
         RefetchSleep(deadline);
     }
-    LogDebug(BCLog::NET, "Block refetch incomplete for %s\n", hash.ToString());
+    LogDebug(BCLog::NET, "Block refetch incomplete (%u requested blocks)\n", requests.size());
     prune_lock.reset();
     return false;
 }

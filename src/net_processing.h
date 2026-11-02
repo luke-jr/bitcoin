@@ -13,6 +13,7 @@
 
 #include <chrono>
 #include <memory>
+#include <span>
 
 class AddrMan;
 class CChainParams;
@@ -126,6 +127,9 @@ public:
 
     //! Resolve missing ancestor headers in bounded batches, then fetch the block. Normal header validation and work limits apply.
     virtual bool EnsureBlockData(const uint256& hash, const interfaces::BlockRefetchOptions& options, std::unique_ptr<interfaces::Handler>& prune_lock) = 0;
+
+    //! Fetch a batch with at most 16 requests in flight. Waits for peers unless interrupted or timed out.
+    virtual bool EnsureBlockData(std::span<const CBlockIndex* const> blocks, const interfaces::BlockRefetchOptions& options, std::unique_ptr<interfaces::Handler>& prune_lock) = 0;
 
     /** Begin running background tasks, should only be called once */
     virtual void StartScheduledTasks(CScheduler& scheduler) = 0;
