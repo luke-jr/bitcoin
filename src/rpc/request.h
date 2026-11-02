@@ -7,6 +7,7 @@
 #define BITCOIN_RPC_REQUEST_H
 
 #include <any>
+#include <functional>
 #include <optional>
 #include <string>
 #include <utility>
@@ -45,6 +46,7 @@ public:
     std::string m_wallet_restriction{"-"};
     std::string peerAddr;
     std::any context;
+    std::function<bool()> client_disconnected;
     JSONRPCVersion m_json_version = JSONRPCVersion::V1_LEGACY;
 
     void parse(const UniValue& valRequest);
