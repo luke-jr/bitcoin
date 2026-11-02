@@ -57,6 +57,7 @@ class WalletBlockRefetchTest(BitcoinTestFramework):
         assert node0.getblockchaininfo()["pruneheight"] > self.funding_height + 10
 
         self.test_rescanblockchain()
+        self.test_import_rescan()
 
     def import_wallet(self, name):
         node = self.nodes[0]
@@ -96,6 +97,26 @@ class WalletBlockRefetchTest(BitcoinTestFramework):
         assert_equal(node0.getblock(node1.getblockhash(self.funding_height), 0, {"refetch_blocks": False}), node1.getblock(node1.getblockhash(self.funding_height), 0))
         self.disconnect_nodes(0, 1)
         node0.unloadwallet("rescan")
+
+    def test_import_rescan(self):
+        node0 = self.nodes[0]
+        request = [{"desc": descsum_create(f"wpkh({self.privkey})"), "timestamp": 0}]
+
+        self.log.info("importdescriptors fails to rescan pruned blocks when refetching is disabled")
+        node0.createwallet(wallet_name="import_disabled", blank=True)
+        result = node0.get_wallet_rpc("import_disabled").importdescriptors(request, [], {"refetch_blocks": False})[0]
+        assert_equal(result["success"], False)
+        assert "Rescan failed for descriptor with timestamp 0" in result["error"]["message"]
+        node0.unloadwallet("import_disabled")
+
+        self.log.info("importdescriptors re-fetches pruned blocks")
+        self.connect_nodes(0, 1)
+        node0.createwallet(wallet_name="import", blank=True)
+        wallet = node0.get_wallet_rpc("import")
+        assert_equal(wallet.importdescriptors(request)[0]["success"], True)
+        assert_equal(wallet.getbalance(), Decimal("1"))
+        node0.unloadwallet("import")
+        self.disconnect_nodes(0, 1)
 
 
 if __name__ == '__main__':
