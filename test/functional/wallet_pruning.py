@@ -29,7 +29,7 @@ class WalletPruningTest(BitcoinTestFramework):
         self.wallet_names = []
         self.extra_args = [
             [], # node dedicated to mining
-            ['-prune=550'], # node dedicated to testing pruning
+            ['-prune=550', '-refetchblocks=0'], # node dedicated to testing pruning
         ]
 
     def skip_test_if_missing_module(self):

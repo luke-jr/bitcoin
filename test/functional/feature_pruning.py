@@ -364,7 +364,7 @@ class PruneTest(BitcoinTestFramework):
     def test_wallet_rescan(self):
         # check that the pruning node's wallet is still in good shape
         self.log.info("Stop and start pruning node to trigger wallet rescan")
-        self.restart_node(2, extra_args=["-prune=550"])
+        self.restart_node(2, extra_args=["-prune=550", "-refetchblocks=0"])
 
         self.wait_until(lambda: self.nodes[2].getwalletinfo()["scanning"] == False)
         self.wait_until(lambda: self.nodes[2].getwalletinfo()["lastprocessedblock"]["height"] == self.nodes[2].getblockcount())

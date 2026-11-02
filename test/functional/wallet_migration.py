@@ -1697,7 +1697,7 @@ class WalletMigrationTest(BitcoinTestFramework):
         shutil.copyfile(self.old_node.wallets_path / "wallet.dat", self.master_node.wallets_path / "wallet.dat")
 
         # Generate blocks just so the wallet best block is pruned
-        self.restart_node(0, ["-fastprune", "-prune=1", "-nowallet"])
+        self.restart_node(0, ["-fastprune", "-prune=1", "-nowallet", "-refetchblocks=0"])
         self.connect_nodes(0, 1)
         self.generate(self.master_node, 450, sync_fun=self.no_op)
         self.master_node.pruneblockchain(250)

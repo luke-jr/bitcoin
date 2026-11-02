@@ -205,7 +205,7 @@ class WalletBackupTest(BitcoinTestFramework):
     def test_pruned_wallet_backup(self):
         self.log.info("Test loading backup on a pruned node when the backup was created close to the prune height of the restoring node")
         node = self.nodes[3]
-        self.restart_node(3, ["-prune=1", "-fastprune=1"])
+        self.restart_node(3, ["-prune=1", "-fastprune=1", "-refetchblocks=0"])
         # Ensure the chain tip is at height 214, because this test assume it is.
         assert_equal(node.getchaintips()[0]["height"], 214)
         # We need a few more blocks so we can actually get above an realistic
