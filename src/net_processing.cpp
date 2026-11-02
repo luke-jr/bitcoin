@@ -533,10 +533,12 @@ public:
 
 private:
     struct BlockRefetchRequest {
+        size_t waiters{0};
         std::set<NodeId> tried;
         SteadyClock::time_point retry{};
         std::optional<NodeId> peer;
     };
+    std::map<uint256, BlockRefetchRequest> m_block_refetches GUARDED_BY(cs_main);
     NodeId BlockRefetchPeer(const CBlockIndex& block, const std::set<NodeId>& tried, bool include_busy = false) EXCLUSIVE_LOCKS_REQUIRED(cs_main, !m_peer_mutex);
     void RequestBlockRefetch(const CBlockIndex& block, BlockRefetchRequest& request) EXCLUSIVE_LOCKS_REQUIRED(cs_main, !m_peer_mutex);
     /** Consider evicting an outbound peer based on the amount of time they've been behind our tip */
@@ -2056,17 +2058,28 @@ bool PeerManagerImpl::EnsureBlockData(const CBlockIndex& block_index, const inte
     if (!options.enabled) return false;
 
     const uint256& hash{block_index.GetBlockHash()};
-    BlockRefetchRequest request;
-    const auto cleanup{interfaces::MakeCleanupHandler([this, &hash, &request] {
+    // Concurrent requests for the same block share a single download.
+    WITH_LOCK(cs_main, ++m_block_refetches[hash].waiters);
+    const auto cleanup{interfaces::MakeCleanupHandler([this, &hash] {
         LOCK(cs_main);
-        if (request.peer) RemoveBlockRequest(hash, *request.peer);
+        const auto it{m_block_refetches.find(hash)};
+        assert(it != m_block_refetches.end() && it->second.waiters > 0);
+        if (--it->second.waiters == 0) {
+            if (it->second.peer) RemoveBlockRequest(hash, *it->second.peer);
+            m_block_refetches.erase(it);
+        }
     })};
 
     while (!m_chainman.m_interrupt) {
         {
             LOCK(cs_main);
+            auto& request{m_block_refetches.at(hash)};
             if (block_index.nStatus & BLOCK_HAVE_DATA) {
-                if (request.peer) LogDebug(BCLog::NET, "Re-fetched block %s from peer=%d\n", hash.ToString(), *request.peer);
+                if (request.peer) {
+                    LogDebug(BCLog::NET, "Re-fetched block %s from peer=%d\n", hash.ToString(), *request.peer);
+                    RemoveBlockRequest(hash, *request.peer);
+                    request.peer.reset();
+                }
                 return true;
             }
             if (!m_chainman.m_blockman.LoadingBlocks()) {
