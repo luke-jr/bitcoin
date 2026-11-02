@@ -41,6 +41,7 @@
 #include <node/warnings.h>
 #include <primitives/transaction.h>
 #include <policy/settings.h>
+#include <rpc/mining.h>
 #include <rpc/server.h>
 #include <rpc/server_util.h>
 #include <rpc/util.h>
@@ -383,8 +384,7 @@ static RPCHelpMan waitfornewblock()
 
     // If the user provided an invalid current_tip then this call immediately
     // returns the current tip.
-    std::optional<BlockRef> new_block = timeout ? miner.waitTipChanged(tip_hash, std::chrono::milliseconds(timeout)) :
-                                              miner.waitTipChanged(tip_hash);
+    std::optional<BlockRef> new_block{WaitForTipChange(miner, tip_hash, timeout ? MillisecondsDouble{std::chrono::milliseconds{timeout}} : MillisecondsDouble::max(), request.client_disconnected)};
 
     // Return current block upon shutdown
     if (new_block) block = *new_block;
@@ -438,9 +438,9 @@ static RPCHelpMan waitforblock()
             auto now{std::chrono::steady_clock::now()};
             if (now >= deadline) break;
             const MillisecondsDouble remaining{deadline - now};
-            new_block = miner.waitTipChanged(block.hash, remaining);
+            new_block = WaitForTipChange(miner, block.hash, remaining, request.client_disconnected);
         } else {
-            new_block = miner.waitTipChanged(block.hash);
+            new_block = WaitForTipChange(miner, block.hash, MillisecondsDouble::max(), request.client_disconnected);
         }
         // Return current block upon shutdown
         if (!new_block) break;
@@ -498,9 +498,9 @@ static RPCHelpMan waitforblockheight()
             auto now{std::chrono::steady_clock::now()};
             if (now >= deadline) break;
             const MillisecondsDouble remaining{deadline - now};
-            new_block = miner.waitTipChanged(block.hash, remaining);
+            new_block = WaitForTipChange(miner, block.hash, remaining, request.client_disconnected);
         } else {
-            new_block = miner.waitTipChanged(block.hash);
+            new_block = WaitForTipChange(miner, block.hash, MillisecondsDouble::max(), request.client_disconnected);
         }
         // Return current block on shutdown
         if (!new_block) break;

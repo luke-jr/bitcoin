@@ -45,6 +45,7 @@
 #include <validation.h>
 #include <validationinterface.h>
 
+#include <algorithm>
 #include <memory>
 #include <stdint.h>
 
@@ -57,6 +58,21 @@ using node::NodeContext;
 using node::RegenerateCommitments;
 using node::UpdateTime;
 using util::ToString;
+
+std::optional<BlockRef> WaitForTipChange(Mining& miner, const uint256& tip, MillisecondsDouble timeout, const std::function<bool()>& client_disconnected)
+{
+    if (!client_disconnected) return miner.waitTipChanged(tip, timeout);
+
+    const auto start{SteadyClock::now()};
+    while (!client_disconnected()) {
+        const MillisecondsDouble elapsed{SteadyClock::now() - start};
+        const auto remaining{std::max(MillisecondsDouble::zero(), timeout - elapsed)};
+        const auto interval{std::min(remaining, MillisecondsDouble{1s})};
+        auto block{miner.waitTipChanged(tip, interval)};
+        if (!block || block->hash != tip || remaining <= interval) return block;
+    }
+    return std::nullopt;
+}
 
 /**
  * Return average network hashes per second based on the last 'lookup' blocks,
@@ -860,14 +876,17 @@ static RPCHelpMan getblocktemplate()
             nTransactionsUpdatedLastLP = nTransactionsUpdatedLast;
         }
 
+        bool disconnected{false};
         // Release lock while waiting
         LEAVE_CRITICAL_SECTION(cs_main);
         {
             MillisecondsDouble checktxtime{std::chrono::minutes(1)};
             while (tip == hashWatchedChain && IsRPCRunning()) {
-                std::optional<BlockRef> maybe_tip{miner.waitTipChanged(hashWatchedChain, checktxtime)};
-                // Node is shutting down
-                if (!maybe_tip) break;
+                std::optional<BlockRef> maybe_tip{WaitForTipChange(miner, hashWatchedChain, checktxtime, request.client_disconnected)};
+                if (!maybe_tip) {
+                    disconnected = request.client_disconnected && request.client_disconnected();
+                    break;
+                }
                 tip = maybe_tip->hash;
                 // Timeout: Check transactions for update
                 // without holding the mempool lock to avoid deadlocks
@@ -878,6 +897,7 @@ static RPCHelpMan getblocktemplate()
         }
         ENTER_CRITICAL_SECTION(cs_main);
 
+        if (disconnected) throw JSONRPCError(RPC_CLIENT_NOT_CONNECTED, "Client disconnected");
         tip = CHECK_NONFATAL(miner.getTip()).value().hash;
 
         if (!IsRPCRunning())
