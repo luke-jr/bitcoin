@@ -12,6 +12,8 @@ import shutil
 import urllib.parse
 
 from test_framework.descriptors import descsum_create
+from test_framework.messages import CBlock, from_hex, msg_block
+from test_framework.p2p import P2PDataStore, p2p_lock
 from test_framework.script_util import key_to_p2wpkh_script
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import (
@@ -26,6 +28,24 @@ from test_framework.wallet import MiniWallet
 from test_framework.wallet_util import generate_keypair
 
 PRUNED_NODE_ARGS = ["-fastprune", "-prune=1"]
+FILTER_NODE_ARGS = PRUNED_NODE_ARGS + ["-blockfilterindex", "-keypool=1"]
+RANGE_XPRV = "tprv8ZgxMBicQKsPd7Uf69XL1XwhmjHopUGep8GuEiJDZmbQz6o58LninorQAfcKZWARbtRtfnLcJ5MQ2AtHcQJCCRUcMRvmDUjyEmNUWwx8UbK"
+
+
+class RefetchPeer(P2PDataStore):
+    def __init__(self):
+        super().__init__()
+        self.pending = []
+        self.withhold = False
+        self.held_blocks = set()
+
+    def on_getdata(self, message):
+        for inv in message.inv:
+            if self.withhold or inv.hash in self.held_blocks:
+                self.pending.append(inv)
+            else:
+                self.getdata_requests.append(inv.hash)
+                self.send_message(msg_block(self.block_store[inv.hash]))
 
 
 class WalletBlockRefetchTest(BitcoinTestFramework):
@@ -33,16 +53,16 @@ class WalletBlockRefetchTest(BitcoinTestFramework):
         self.add_wallet_options(parser, legacy=False)
 
     def set_test_params(self):
-        self.num_nodes = 2
+        self.num_nodes = 3
         self.setup_clean_chain = True
-        # node0: pruned, refetching; node1: archive peer
-        self.extra_args = [PRUNED_NODE_ARGS, []]
+        # node0: pruned, refetching; node1: archive peer; node2: pruned with block filters
+        self.extra_args = [PRUNED_NODE_ARGS, [], FILTER_NODE_ARGS]
 
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()
 
     def run_test(self):
-        node0, node1 = self.nodes
+        node0, node1, node2 = self.nodes
         # Give the funding blocks old timestamps, so that descriptor imports
         # with timestamp "now" (which look back two hours) don't rescan them.
         node1.setmocktime(node1.getblockheader(node1.getbestblockhash())["time"] + 1)
@@ -57,20 +77,32 @@ class WalletBlockRefetchTest(BitcoinTestFramework):
         self.generate(node1, 1)
         self.funding_height = node1.getblockcount()
 
-        self.generate(node1, 419)
+        # Fund a ranged descriptor at indexes 0, 1 and 0 in consecutive blocks
+        self.range_desc = descsum_create(f"wpkh({RANGE_XPRV}/0/*)")
+        addresses = node1.deriveaddresses(self.range_desc, [0, 1])
+        for address in (addresses[0], addresses[1], addresses[0]):
+            self.wallet.send_to(from_node=node1, scriptPubKey=bytes.fromhex(node1.validateaddress(address)["scriptPubKey"]), amount=100_000_000)
+            self.generate(node1, 1)
+        self.range_height = self.funding_height + 1
+
+        self.generate(node1, 416)
         node1.setmocktime(0)
         self.generate(node1, 300)
 
-        self.log.info("Prune node0 well past the funding block")
-        node0.pruneblockchain(500)
-        assert node0.getblockchaininfo()["pruneheight"] > self.funding_height + 10
+        self.log.info("Prune the pruned nodes well past the funding blocks")
+        for node in (node0, node2):
+            node.pruneblockchain(500)
+            assert node.getblockchaininfo()["pruneheight"] > self.funding_height + 40
+        self.disconnect_nodes(1, 2)
 
         # Re-fetched blocks are stored alongside recent blocks, so they stay
         # available: run tests needing specific pruned blocks first.
         self.test_rescanblockchain()
+        self.test_parallel_rescan()
         self.test_load_options()
         self.test_import_rescan()
         self.test_load_wallet()
+        self.test_descriptor_growth_lock()
 
     def create_backup(self, desc, name):
         node0 = self.nodes[0]
@@ -98,7 +130,7 @@ class WalletBlockRefetchTest(BitcoinTestFramework):
         return [lock for lock in node.listprunelocks()["prune_locks"] if lock["desc"] == "Block refetch in progress"]
 
     def test_rescanblockchain(self):
-        node0, node1 = self.nodes
+        node0, node1, _ = self.nodes
         wallet = self.import_wallet("rescan")
         start, stop = self.funding_height - 1, self.funding_height + 1
 
@@ -200,6 +232,68 @@ class WalletBlockRefetchTest(BitcoinTestFramework):
                 conn.close()
             self.wait_until(lambda: not active_loadwallet(), timeout=5)
             assert "noload" not in node0.listwallets()
+
+    def test_parallel_rescan(self):
+        node0, node1, _ = self.nodes
+        self.log.info("A rescan requests multiple blocks before receiving any")
+        start, stop = self.funding_height + 30, self.funding_height + 36
+        hashes = [node1.getblockhash(height) for height in range(start, stop + 1)]
+        peer = node0.add_p2p_connection(RefetchPeer())
+        with p2p_lock:
+            peer.block_store = {int(blockhash, 16): from_hex(CBlock(), node1.getblock(blockhash, 0)) for blockhash in hashes}
+            peer.withhold = True
+        wallet = self.import_wallet("parallel")
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            scan_rpc = get_rpc_proxy(node0.url + "/wallet/parallel", node0.index)
+            scan = executor.submit(scan_rpc.rescanblockchain, start, stop)
+            self.wait_until(lambda: len(peer.pending) == len(hashes))
+            locks = self.refetch_prune_locks(node0)
+            assert_equal(len(locks), 1)
+            assert_equal(locks[0]["height"], [start, stop])
+            assert_equal(locks[0]["temporary"], True)
+
+            self.log.info("Aborting a rescan interrupts its pending parallel downloads")
+            assert_equal(wallet.abortrescan(), True)
+            assert_raises_rpc_error(-1, "Rescan aborted", scan.result, timeout=5)
+        assert_equal(self.refetch_prune_locks(node0), [])
+
+        with p2p_lock:
+            peer.withhold = False
+            peer.pending.clear()
+        assert_equal(wallet.rescanblockchain(start, stop), {"start_height": start, "stop_height": stop})
+        with p2p_lock:
+            assert_equal(set(peer.getdata_requests), set(int(blockhash, 16) for blockhash in hashes))
+        node0.unloadwallet("parallel")
+        node0.disconnect_p2ps()
+
+    def test_descriptor_growth_lock(self):
+        _, node1, node2 = self.nodes
+        self.log.info("Blocks matching a descriptor's range only once it grows are still fetched, without releasing the batch prune lock")
+        start = self.range_height
+        node2.createwallet(wallet_name="range", blank=True)
+        wallet = node2.get_wallet_rpc("range")
+        assert_equal(wallet.importdescriptors([{"desc": self.range_desc, "timestamp": "now", "active": True, "range": [0, 0]}])[0]["success"], True)
+        hashes = [node1.getblockhash(height) for height in range(start, start + 3)]
+        blocks = [from_hex(CBlock(), node1.getblock(blockhash, 0)) for blockhash in hashes]
+        peer = node2.add_p2p_connection(RefetchPeer())
+        with p2p_lock:
+            peer.block_store = {int(blockhash, 16): block for blockhash, block in zip(hashes, blocks)}
+            peer.held_blocks.add(int(hashes[1], 16))
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            scan_rpc = get_rpc_proxy(node2.url + "/wallet/range", node2.index)
+            scan = executor.submit(scan_rpc.rescanblockchain, start, start + 2)
+            self.wait_until(lambda: len(peer.pending) == 1)
+            assert_equal(sorted(lock["height"] for lock in self.refetch_prune_locks(node2)), [[start, start + 2], [start + 1, start + 1]])
+            node2.pruneblockchain(500)
+            with p2p_lock:
+                peer.send_message(msg_block(blocks[1]))
+                peer.pending.clear()
+            assert_equal(scan.result(timeout=5), {"start_height": start, "stop_height": start + 2})
+        assert_equal(wallet.getbalance(), Decimal("3"))
+        assert_equal(self.refetch_prune_locks(node2), [])
+        node2.unloadwallet("range")
+        node2.disconnect_p2ps()
 
 
 if __name__ == '__main__':
