@@ -72,6 +72,8 @@ class WalletBlockRefetchTest(BitcoinTestFramework):
         self.privkey, pubkey = generate_keypair(wif=True)
         self.log.info("Back up wallets synced before the funding blocks")
         self.old_backup = self.create_backup(f"wpkh({self.privkey})", "old")
+        other_privkey, _ = generate_keypair(wif=True)
+        self.irrelevant_backup = self.create_backup(f"wpkh({other_privkey})", "irrelevant")
 
         self.wallet.send_to(from_node=node1, scriptPubKey=key_to_p2wpkh_script(pubkey), amount=100_000_000)
         self.generate(node1, 1)
@@ -103,6 +105,7 @@ class WalletBlockRefetchTest(BitcoinTestFramework):
         self.test_import_rescan()
         self.test_load_wallet()
         self.test_descriptor_growth_lock()
+        self.test_filter_index_without_refetch()
 
     def create_backup(self, desc, name):
         node0 = self.nodes[0]
@@ -118,8 +121,8 @@ class WalletBlockRefetchTest(BitcoinTestFramework):
         (node.wallets_path / name).mkdir()
         shutil.copyfile(self.old_backup, node.wallets_path / name / "wallet.dat")
 
-    def import_wallet(self, name):
-        node = self.nodes[0]
+    def import_wallet(self, name, node=None):
+        node = node or self.nodes[0]
         node.createwallet(wallet_name=name, blank=True)
         wallet = node.get_wallet_rpc(name)
         assert_equal(wallet.importdescriptors([{"desc": descsum_create(f"wpkh({self.privkey})"), "timestamp": "now"}])[0]["success"], True)
@@ -294,6 +297,20 @@ class WalletBlockRefetchTest(BitcoinTestFramework):
         assert_equal(self.refetch_prune_locks(node2), [])
         node2.unloadwallet("range")
         node2.disconnect_p2ps()
+
+    def test_filter_index_without_refetch(self):
+        node2 = self.nodes[2]
+        self.restart_node(2, extra_args=FILTER_NODE_ARGS + ["-refetchblocks=0"])
+        self.log.info("Without refetching, a block filter index allows rescanning pruned blocks irrelevant to the wallet")
+        wallet = self.import_wallet("filter", node2)
+        start, stop = self.funding_height + 10, self.funding_height + 20
+        assert_equal(wallet.rescanblockchain(start, stop), {"start_height": start, "stop_height": stop})
+        assert_raises_rpc_error(-1, "Rescan failed", wallet.rescanblockchain, self.funding_height - 1, self.funding_height + 1)
+
+        self.log.info("Without refetching, a block filter index allows loading wallets missing only irrelevant pruned blocks")
+        node2.restorewallet("irrelevant", self.irrelevant_backup)
+        assert_raises_rpc_error(-4, "Failed to rescan the wallet during initialization", node2.restorewallet, "old", self.old_backup)
+        assert "old" not in node2.listwallets()
 
 
 if __name__ == '__main__':
