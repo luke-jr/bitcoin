@@ -911,6 +911,18 @@ bool MaybeRefetchBlockData(const std::any& context, const uint256& hash, const i
     return MaybeRefetchBlockData(context, *blockindex, options, prune_lock);
 }
 
+template <typename Fetch>
+static bool RefetchWithBudget(interfaces::BlockRefetchOptions& options, Fetch&& fetch)
+{
+    const auto start{SteadyClock::now()};
+    const bool fetched{fetch(options)};
+    if (options.timeout) {
+        const auto elapsed{SteadyClock::now() - start};
+        *options.timeout = elapsed >= *options.timeout ? SteadyClock::duration::zero() : *options.timeout - elapsed;
+    }
+    return fetched;
+}
+
 void CheckBlockDataAvailability(BlockManager& blockman, const CBlockIndex& blockindex, bool check_for_undo)
 {
     AssertLockHeld(cs_main);
@@ -2575,8 +2587,14 @@ static RPCHelpMan getblockstats()
         [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
 {
     ChainstateManager& chainman = EnsureAnyChainman(request.context);
-    const auto refetch_options{GetBlockRefetchOptions(request.context, request.params[2], /*method_default=*/false, request.client_disconnected)};
+    auto refetch_options{GetBlockRefetchOptions(request.context, request.params[2], /*method_default=*/false, request.client_disconnected)};
     std::unique_ptr<interfaces::Handler> prune_lock;
+    if (request.params[0].isStr()) {
+        const uint256 hash{ParseHashV(request.params[0], "hash_or_height")};
+        if (!WITH_LOCK(cs_main, return chainman.m_blockman.LookupBlockIndex(hash) != nullptr)) {
+            RefetchWithBudget(refetch_options, [&](const auto& options) { return MaybeRefetchBlockData(request.context, hash, options, prune_lock); });
+        }
+    }
     const CBlockIndex& pindex{*CHECK_NONFATAL(ParseHashOrHeight(request.params[0], chainman))};
 
     std::set<std::string> stats;
@@ -2602,7 +2620,7 @@ static RPCHelpMan getblockstats()
 
     // Undo data cannot be re-fetched, so only fetch the block if it will be usable.
     if (!loop_inputs || WITH_LOCK(cs_main, return (pindex.nStatus & BLOCK_HAVE_UNDO) != 0)) {
-        MaybeRefetchBlockData(request.context, pindex, refetch_options, prune_lock);
+        RefetchWithBudget(refetch_options, [&](const auto& options) { return MaybeRefetchBlockData(request.context, pindex, options, prune_lock); });
     }
     const CBlock block{GetBlockChecked(chainman.m_blockman, pindex)};
     const CBlockUndo blockUndo{loop_inputs ? GetUndoChecked(chainman.m_blockman, pindex) : CBlockUndo{}};
