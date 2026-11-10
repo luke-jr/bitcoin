@@ -240,17 +240,30 @@ BOOST_AUTO_TEST_CASE(flatfile_nocow)
         FlatFileSeq compressed_disabled{compressed_dir, "test", 4096, NoCowMode::Disabled};
         FlatFileSeq compressed_enabled{compressed_dir, "test", 4096, NoCowMode::Forced};
 
+        bool preserves_compression{false};
+        {
+            FILE* probe_file{compressed_disabled.Open({5, 0})};
+            AutoFile probe{probe_file};
+            BOOST_REQUIRE(!probe.IsNull());
+            int combined_flags{get_flags(compressed_disabled.FileName({5, 0})) | FS_NOCOW_FL};
+            if (ioctl(fileno(probe_file), FS_IOC_SETFLAGS, &combined_flags) == 0) {
+                combined_flags = get_flags(compressed_disabled.FileName({5, 0}));
+                preserves_compression = (combined_flags & FS_NOCOW_FL) && (combined_flags & FS_COMPR_FL);
+            } else {
+                BOOST_REQUIRE(errno == EINVAL || errno == EOPNOTSUPP);
+            }
+        }
         open_file(compressed_auto, {0, 0});
         int flags{get_flags(compressed_auto.FileName({0, 0}))};
         BOOST_CHECK(flags & FS_COMPR_FL);
-        BOOST_CHECK(!(flags & FS_NOCOW_FL));
+        BOOST_CHECK_EQUAL(bool(flags & FS_NOCOW_FL), preserves_compression);
         open_file(compressed_disabled, {1, 0});
         flags = get_flags(compressed_disabled.FileName({1, 0}));
         BOOST_CHECK(flags & FS_COMPR_FL);
         BOOST_CHECK(!(flags & FS_NOCOW_FL));
         open_file(compressed_enabled, {2, 0});
         flags = get_flags(compressed_enabled.FileName({2, 0}));
-        BOOST_CHECK(!(flags & FS_COMPR_FL));
+        BOOST_CHECK_EQUAL(bool(flags & FS_COMPR_FL), preserves_compression);
         BOOST_CHECK(flags & FS_NOCOW_FL);
         BOOST_CHECK(get_flags(compressed_dir) & FS_COMPR_FL);
 
@@ -267,7 +280,7 @@ BOOST_AUTO_TEST_CASE(flatfile_nocow)
         BOOST_CHECK_EQUAL(get_flags(compressed_enabled.FileName({3, 0})), compressed_nonempty_flags);
         BOOST_REQUIRE_EQUAL(compressed_enabled.Allocate({4, 0}, 1, out_of_space), 4096U);
         flags = get_flags(compressed_enabled.FileName({4, 0}));
-        BOOST_CHECK(!(flags & FS_COMPR_FL));
+        BOOST_CHECK_EQUAL(bool(flags & FS_COMPR_FL), preserves_compression);
         BOOST_CHECK(flags & FS_NOCOW_FL);
     }
 }

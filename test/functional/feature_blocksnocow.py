@@ -142,6 +142,21 @@ class BlocksNoCowTest(BitcoinTestFramework):
 
         for i, block_dir in enumerate(block_dirs):
             btrfs = is_btrfs(block_dir)
+            preserves_compression = False
+            if btrfs and i in (2, 5, 6):
+                probe = block_dir / "nocow-probe"
+                probe.touch()
+                try:
+                    try:
+                        set_file_flags(probe, file_flags(probe) | FS_NOCOW_FL)
+                    except OSError as error:
+                        if error.errno not in (errno.EINVAL, errno.EOPNOTSUPP):
+                            raise
+                    else:
+                        flags = file_flags(probe)
+                        preserves_compression = bool(flags & FS_NOCOW_FL) and bool(flags & FS_COMPR_FL)
+                finally:
+                    probe.unlink()
             for name in ("blk00000.dat", "rev00000.dat"):
                 flags = file_flags(block_dir / name)
                 actual = bool(flags & FS_NOCOW_FL)
@@ -150,11 +165,11 @@ class BlocksNoCowTest(BitcoinTestFramework):
                     if not actual and not inherited_nocow:
                         assert "NOCOW" in (self.nodes[i].chain_path / "debug.log").read_text(encoding="utf-8")
                     continue
-                auto = i in (0, 5) and not (parent_flags[i] & FS_COMPR_FL)
+                auto = i in (0, 5) and (preserves_compression or not (parent_flags[i] & FS_COMPR_FL))
                 expected = inherited_nocow or (btrfs and (auto or i in (2, 4, 6)))
                 assert_equal(actual, expected)
                 if btrfs and i in (2, 5, 6):
-                    assert_equal(bool(flags & FS_COMPR_FL), i == 5)
+                    assert_equal(bool(flags & FS_COMPR_FL), i == 5 or preserves_compression)
 
         index_dir = self.nodes[0].chain_path / "indexes" / "blockfilter" / "basic"
         filter_files = list(index_dir.glob("fltr*.dat"))
