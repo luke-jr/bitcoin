@@ -6,6 +6,7 @@
 #ifndef BITCOIN_FLATFILE_H
 #define BITCOIN_FLATFILE_H
 
+#include <optional>
 #include <string>
 
 #include <serialize.h>
@@ -48,6 +49,7 @@ private:
     const fs::path m_dir;
     const char* const m_prefix;
     const size_t m_chunk_size;
+    const std::optional<bool> m_nocow;
 
 public:
     /**
@@ -56,8 +58,9 @@ public:
      * @param dir The base directory that all files live in.
      * @param prefix A short prefix given to all file names.
      * @param chunk_size Disk space is pre-allocated in multiples of this amount.
+     * @param nocow Set NOCOW on empty files: true to force, false never, or nullopt on Btrfs unless marked for compression.
      */
-    FlatFileSeq(fs::path dir, const char* prefix, size_t chunk_size);
+    FlatFileSeq(fs::path dir, const char* prefix, size_t chunk_size, std::optional<bool> nocow = false);
 
     /** Get the name of the file at the given position. */
     fs::path FileName(const FlatFilePos& pos) const;
