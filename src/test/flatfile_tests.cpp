@@ -2,6 +2,8 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <bitcoin-build-config.h>
+
 #include <clientversion.h>
 #include <common/args.h>
 #include <flatfile.h>
@@ -10,11 +12,20 @@
 
 #include <boost/test/unit_test.hpp>
 
-#ifdef __linux__
+#if HAVE_FILE_NOCOW && HAVE_BTRFS_STATFS
+#if __has_include(<linux/fs.h>)
 #include <linux/fs.h>
+#endif
+#if __has_include(<linux/magic.h>)
 #include <linux/magic.h>
+#endif
 #include <sys/ioctl.h>
+#include <sys/types.h>
+#if __has_include(<sys/vfs.h>)
 #include <sys/vfs.h>
+#else
+#include <sys/mount.h>
+#endif
 #endif
 
 BOOST_FIXTURE_TEST_SUITE(flatfile_tests, BasicTestingSetup)
@@ -120,7 +131,7 @@ BOOST_AUTO_TEST_CASE(flatfile_allocate)
     BOOST_CHECK(!out_of_space);
 }
 
-#ifdef __linux__
+#if HAVE_FILE_NOCOW && HAVE_BTRFS_STATFS
 BOOST_AUTO_TEST_CASE(flatfile_nocow)
 {
     const auto dir = m_args.GetDataDirBase() / "nocow";

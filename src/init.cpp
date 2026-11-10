@@ -1295,6 +1295,11 @@ bool AppInitParameterInteraction(const ArgsManager& args)
         if (!blockman_result) {
             return InitError(util::ErrorString(blockman_result));
         }
+#if !HAVE_FILE_NOCOW
+        if (blockman_opts_dummy.blockfile_nocow == NoCowMode::Forced) {
+            InitWarning(_("NOCOW was requested with -setnocow, but is not supported on this platform; continuing without setting NOCOW."));
+        }
+#endif
         CTxMemPool::Options mempool_opts{};
         auto mempool_result{ApplyArgsManOptions(args, chainparams, mempool_opts)};
         if (!mempool_result) {

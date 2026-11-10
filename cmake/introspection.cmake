@@ -80,6 +80,48 @@ check_cxx_source_compiles("
   " HAVE_POSIX_FALLOCATE
 )
 
+# Check for filesystem NOCOW attributes and optional Btrfs identification.
+check_cxx_source_compiles([[
+  #include <cstdio>
+  #include <sys/ioctl.h>
+  #include <sys/stat.h>
+  #include <unistd.h>
+  #if __has_include(<linux/fs.h>)
+  #include <linux/fs.h>
+  #endif
+
+  int main()
+  {
+    const int fd{fileno(stdin)};
+    struct stat status{};
+    int flags{FS_NOCOW_FL};
+    return fstat(fd, &status) + !S_ISREG(status.st_mode)
+        + ioctl(fd, FS_IOC_GETFLAGS, &flags) + ioctl(fd, FS_IOC_SETFLAGS, &flags);
+  }
+  ]] HAVE_FILE_NOCOW
+)
+
+if(HAVE_FILE_NOCOW)
+  check_cxx_source_compiles([[
+    #include <sys/types.h>
+    #if __has_include(<sys/vfs.h>)
+    #include <sys/vfs.h>
+    #else
+    #include <sys/mount.h>
+    #endif
+    #if __has_include(<linux/magic.h>)
+    #include <linux/magic.h>
+    #endif
+
+    int main()
+    {
+      struct statfs filesystem{};
+      return fstatfs(0, &filesystem) + (filesystem.f_type == BTRFS_SUPER_MAGIC);
+    }
+    ]] HAVE_BTRFS_STATFS
+  )
+endif()
+
 # Check for strong getauxval() support in the system headers.
 check_cxx_source_compiles("
   #include <sys/auxv.h>

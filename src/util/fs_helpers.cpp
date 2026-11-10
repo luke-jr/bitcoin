@@ -41,12 +41,23 @@
 #include <fcntl.h>
 #include <sys/resource.h>
 #include <unistd.h>
-#ifdef __linux__
+#if HAVE_FILE_NOCOW
+#if __has_include(<linux/fs.h>)
 #include <linux/fs.h>
-#include <linux/magic.h>
+#endif
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#if HAVE_BTRFS_STATFS
+#include <sys/types.h>
+#if __has_include(<linux/magic.h>)
+#include <linux/magic.h>
+#endif
+#if __has_include(<sys/vfs.h>)
 #include <sys/vfs.h>
+#else
+#include <sys/mount.h>
+#endif
+#endif
 #endif
 #else
 #include <io.h> /* For _get_osfhandle, _chsize */
@@ -215,7 +226,7 @@ int RaiseFileDescriptorLimit(int nMinFD)
 void SetFileNoCow(FILE* file, const fs::path& path, NoCowMode mode)
 {
     if (mode == NoCowMode::Disabled) return;
-#ifdef __linux__
+#if HAVE_FILE_NOCOW
     const int fd{fileno(file)};
     struct stat status{};
     if (fstat(fd, &status) != 0) {
@@ -226,12 +237,17 @@ void SetFileNoCow(FILE* file, const fs::path& path, NoCowMode mode)
     }
 
     const auto is_btrfs = [&, func = __func__] {
+#if HAVE_BTRFS_STATFS
         struct statfs filesystem{};
         if (fstatfs(fd, &filesystem) != 0) {
             LogWarning("%s: Unable to determine filesystem type for %s: %s", func, fs::PathToString(path), SysErrorString(errno));
             return false;
         }
         return static_cast<unsigned long>(filesystem.f_type) == BTRFS_SUPER_MAGIC;
+#else
+        (void)func;
+        return false;
+#endif
     };
     bool btrfs{false};
     if (mode == NoCowMode::Auto) {
@@ -245,9 +261,10 @@ void SetFileNoCow(FILE* file, const fs::path& path, NoCowMode mode)
         return;
     }
     if (flags & FS_NOCOW_FL) return;
-    if (mode == NoCowMode::Forced && (flags & FS_COMPR_FL)) btrfs = is_btrfs();
     const int original_flags{flags};
     bool cleared_compression{false};
+#ifdef FS_COMPR_FL
+    if (mode == NoCowMode::Forced && (flags & FS_COMPR_FL)) btrfs = is_btrfs();
     if (btrfs && (flags & FS_COMPR_FL)) {
         if (mode == NoCowMode::Auto) {
             LogDebug(BCLog::BLOCKSTORAGE, "Preserving compression on %s\n", fs::PathToString(path));
@@ -261,6 +278,7 @@ void SetFileNoCow(FILE* file, const fs::path& path, NoCowMode mode)
         }
         cleared_compression = true;
     }
+#endif
     const auto restore_compression = [&] {
         if (cleared_compression && ioctl(fd, FS_IOC_SETFLAGS, &original_flags) != 0) {
             LogWarning("%s: Unable to restore compression on %s: %s", __func__, fs::PathToString(path), SysErrorString(errno));
@@ -285,7 +303,7 @@ void SetFileNoCow(FILE* file, const fs::path& path, NoCowMode mode)
     LogDebug(BCLog::BLOCKSTORAGE, "Set NOCOW on %s\n", fs::PathToString(path));
 #else
     (void)file;
-    if (mode == NoCowMode::Forced) LogWarning("%s: NOCOW is not supported on this platform for %s", __func__, fs::PathToString(path));
+    (void)path;
 #endif
 }
 

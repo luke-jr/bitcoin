@@ -100,6 +100,12 @@
 /* Define this symbol if you have posix_fallocate */
 #cmakedefine HAVE_POSIX_FALLOCATE 1
 
+/* Define to 1 if the filesystem NOCOW attribute can be set using file-flag ioctls. */
+#cmakedefine01 HAVE_FILE_NOCOW
+
+/* Define to 1 if fstatfs can identify Btrfs by its filesystem magic number. */
+#cmakedefine01 HAVE_BTRFS_STATFS
+
 #cmakedefine01 HAVE_IOPOLICY
 
 #cmakedefine01 HAVE_IOPRIO_SYSCALL

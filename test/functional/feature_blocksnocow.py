@@ -18,6 +18,7 @@ from test_framework.util import assert_equal
 FS_NOCOW_FL = 0x00800000
 FS_COMPR_FL = 0x00000004
 BTRFS_SUPER_MAGIC = 0x9123683E
+UNSUPPORTED_WARNING = "NOCOW was requested with -setnocow, but is not supported on this platform; continuing without setting NOCOW."
 
 
 def supports_flag_ioctls():
@@ -117,6 +118,15 @@ class BlocksNoCowTest(BitcoinTestFramework):
                 f"Error: Invalid -setnocow value {value} (expected auto, 0, 1, blocks, or all).",
             )
         self.start_node(1, ["-setnocow=auto"])
+
+        supported = self.config["components"].getboolean("HAVE_FILE_NOCOW", fallback=False)
+        for i, node in enumerate(self.nodes):
+            log = (node.chain_path / "debug.log").read_text(encoding="utf-8")
+            assert_equal(log.count(UNSUPPORTED_WARNING), int(not supported and i in (2, 4, 6)))
+        if not supported:
+            for i in range(self.num_nodes):
+                self.stop_node(i, expected_stderr=f"Warning: {UNSUPPORTED_WARNING}" if i in (2, 4, 6) else "")
+            return
 
         if not supports_flag_ioctls():
             self.log.info("File-attribute checks require a supported Linux ioctl ABI")
