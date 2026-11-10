@@ -10,6 +10,7 @@
 #include <util/fs.h>
 
 #include <cstdint>
+#include <optional>
 
 class CChainParams;
 
@@ -27,6 +28,7 @@ struct BlockManagerOpts {
     uint64_t prune_target{0};
     int64_t prune_target_during_init{-1};
     bool fast_prune{false};
+    std::optional<bool> blockfile_nocow{};
     const fs::path blocks_dir;
     Notifications& notifications;
     DBParams block_tree_db_params;

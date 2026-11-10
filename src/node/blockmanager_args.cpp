@@ -37,6 +37,17 @@ util::Result<uint64_t> ParsePruneOption(const int64_t nPruneArg, const std::stri
 util::Result<void> ApplyArgsManOptions(const ArgsManager& args, BlockManager::Options& opts)
 {
     if (auto value{args.GetBoolArg("-blocksxor")}) opts.use_xor = *value;
+    if (auto value{args.GetArg("-setnocow")}) {
+        if (*value == "auto") {
+            opts.blockfile_nocow.reset();
+        } else if (*value == "0") {
+            opts.blockfile_nocow = false;
+        } else if (value->empty() || *value == "1" || *value == "blocks") {
+            opts.blockfile_nocow = true;
+        } else {
+            return util::Error{strprintf(_("Invalid -setnocow value %s (expected auto, 0, 1, or blocks)."), *value)};
+        }
+    }
 
     // block pruning; get the amount of disk space (in MiB) to allot for block & undo files
     int64_t nPruneArg{args.GetIntArg("-prune", opts.prune_target)};
