@@ -10,6 +10,13 @@
 
 #include <boost/test/unit_test.hpp>
 
+#ifdef __linux__
+#include <linux/fs.h>
+#include <linux/magic.h>
+#include <sys/ioctl.h>
+#include <sys/vfs.h>
+#endif
+
 BOOST_FIXTURE_TEST_SUITE(flatfile_tests, BasicTestingSetup)
 
 BOOST_AUTO_TEST_CASE(flatfile_filename)
@@ -112,6 +119,148 @@ BOOST_AUTO_TEST_CASE(flatfile_allocate)
     BOOST_CHECK_EQUAL(fs::file_size(seq.FileName(FlatFilePos(0, 99))), 200U);
     BOOST_CHECK(!out_of_space);
 }
+
+#ifdef __linux__
+BOOST_AUTO_TEST_CASE(flatfile_nocow)
+{
+    const auto dir = m_args.GetDataDirBase() / "nocow";
+    fs::create_directories(dir);
+
+    struct statfs filesystem{};
+    BOOST_REQUIRE_EQUAL(statfs(dir.c_str(), &filesystem), 0);
+    const bool btrfs{static_cast<unsigned long>(filesystem.f_type) == BTRFS_SUPER_MAGIC};
+
+    FILE* probe{fsbridge::fopen(dir, "rb")};
+    BOOST_REQUIRE(probe);
+    int dir_flags{};
+    const int probe_result{ioctl(fileno(probe), FS_IOC_GETFLAGS, &dir_flags)};
+    BOOST_REQUIRE_EQUAL(std::fclose(probe), 0);
+    if (probe_result != 0 && !btrfs) {
+        BOOST_TEST_MESSAGE("Filesystem does not support reading file attributes; skipping NOCOW checks");
+        return;
+    }
+    BOOST_REQUIRE_EQUAL(probe_result, 0);
+
+    const auto get_flags = [](const fs::path& path) {
+        FILE* file{fsbridge::fopen(path, "rb")};
+        BOOST_REQUIRE(file);
+        int flags{};
+        const int result{ioctl(fileno(file), FS_IOC_GETFLAGS, &flags)};
+        BOOST_REQUIRE_EQUAL(std::fclose(file), 0);
+        BOOST_REQUIRE_EQUAL(result, 0);
+        return flags;
+    };
+    const auto set_flags = [](const fs::path& path, int flags) {
+        FILE* file{fsbridge::fopen(path, "rb")};
+        BOOST_REQUIRE(file);
+        const int result{ioctl(fileno(file), FS_IOC_SETFLAGS, &flags)};
+        BOOST_REQUIRE_EQUAL(std::fclose(file), 0);
+        BOOST_REQUIRE_EQUAL(result, 0);
+    };
+    if (btrfs && (dir_flags & (FS_NOCOW_FL | FS_COMPR_FL))) set_flags(dir, dir_flags & ~(FS_NOCOW_FL | FS_COMPR_FL));
+
+    FlatFileSeq generic{dir, "test", 4096};
+    FlatFileSeq automatic{dir, "test", 4096, std::nullopt};
+    FlatFileSeq disabled{dir, "test", 4096, false};
+    FlatFileSeq enabled{dir, "test", 4096, true};
+    const auto open_file = [](const FlatFileSeq& seq, const FlatFilePos& pos, bool read_only = false) {
+        AutoFile file{seq.Open(pos, read_only)};
+        BOOST_REQUIRE(!file.IsNull());
+    };
+    const auto flags_at = [&](const FlatFilePos& pos) { return get_flags(generic.FileName(pos)); };
+    const auto nocow_at = [&](const FlatFilePos& pos) { return (flags_at(pos) & FS_NOCOW_FL) != 0; };
+
+    open_file(generic, {0, 0});
+    const bool inherited{nocow_at({0, 0})};
+    if (btrfs) BOOST_CHECK(!inherited);
+
+    open_file(automatic, {1, 0});
+    BOOST_CHECK_EQUAL(nocow_at({1, 0}), btrfs || inherited);
+    open_file(disabled, {2, 0});
+    BOOST_CHECK_EQUAL(nocow_at({2, 0}), inherited);
+    open_file(enabled, {3, 0});
+    if (btrfs) BOOST_CHECK(nocow_at({3, 0}));
+
+    open_file(generic, {4, 0});
+    open_file(automatic, {4, 0});
+    BOOST_CHECK_EQUAL(nocow_at({4, 0}), btrfs || inherited);
+    open_file(generic, {5, 0});
+    open_file(automatic, {5, 128});
+    BOOST_CHECK_EQUAL(nocow_at({5, 0}), btrfs || inherited);
+    open_file(automatic, {6, 128});
+    BOOST_CHECK_EQUAL(nocow_at({6, 0}), btrfs || inherited);
+
+    bool out_of_space{false};
+    BOOST_REQUIRE_EQUAL(automatic.Allocate({7, 0}, 1, out_of_space), 4096U);
+    BOOST_CHECK(!out_of_space);
+    BOOST_CHECK_EQUAL(fs::file_size(generic.FileName({7, 0})), 4096U);
+    BOOST_CHECK_EQUAL(nocow_at({7, 0}), btrfs || inherited);
+
+    {
+        FILE* file{generic.Open({8, 0})};
+        BOOST_REQUIRE(file);
+        BOOST_REQUIRE_EQUAL(std::fputc('x', file), 'x');
+        BOOST_REQUIRE_EQUAL(std::fclose(file), 0);
+    }
+    const int nonempty_flags{flags_at({8, 0})};
+    open_file(enabled, {8, 0});
+    open_file(enabled, {8, 1});
+    BOOST_CHECK_EQUAL(flags_at({8, 0}), nonempty_flags);
+
+    open_file(generic, {9, 0});
+    const int readonly_flags{flags_at({9, 0})};
+    open_file(automatic, {9, 0}, true);
+    BOOST_CHECK_EQUAL(flags_at({9, 0}), readonly_flags);
+
+    if (btrfs) {
+        const auto inherited_dir = dir / "inherited";
+        fs::create_directories(inherited_dir);
+        set_flags(inherited_dir, get_flags(inherited_dir) | FS_NOCOW_FL);
+        FlatFileSeq inherited_disabled{inherited_dir, "test", 4096, false};
+        open_file(inherited_disabled, {0, 0});
+        BOOST_CHECK(get_flags(inherited_disabled.FileName({0, 0})) & FS_NOCOW_FL);
+        open_file(inherited_disabled, {0, 0});
+        BOOST_CHECK(get_flags(inherited_disabled.FileName({0, 0})) & FS_NOCOW_FL);
+
+        const auto compressed_dir = dir / "compressed";
+        fs::create_directories(compressed_dir);
+        set_flags(compressed_dir, get_flags(compressed_dir) | FS_COMPR_FL);
+        FlatFileSeq compressed_auto{compressed_dir, "test", 4096, std::nullopt};
+        FlatFileSeq compressed_disabled{compressed_dir, "test", 4096, false};
+        FlatFileSeq compressed_enabled{compressed_dir, "test", 4096, true};
+
+        open_file(compressed_auto, {0, 0});
+        int flags{get_flags(compressed_auto.FileName({0, 0}))};
+        BOOST_CHECK(flags & FS_COMPR_FL);
+        BOOST_CHECK(!(flags & FS_NOCOW_FL));
+        open_file(compressed_disabled, {1, 0});
+        flags = get_flags(compressed_disabled.FileName({1, 0}));
+        BOOST_CHECK(flags & FS_COMPR_FL);
+        BOOST_CHECK(!(flags & FS_NOCOW_FL));
+        open_file(compressed_enabled, {2, 0});
+        flags = get_flags(compressed_enabled.FileName({2, 0}));
+        BOOST_CHECK(!(flags & FS_COMPR_FL));
+        BOOST_CHECK(flags & FS_NOCOW_FL);
+        BOOST_CHECK(get_flags(compressed_dir) & FS_COMPR_FL);
+
+        {
+            FILE* file{compressed_auto.Open({3, 0})};
+            BOOST_REQUIRE(file);
+            BOOST_REQUIRE_EQUAL(std::fputc('x', file), 'x');
+            BOOST_REQUIRE_EQUAL(std::fclose(file), 0);
+        }
+        const int compressed_nonempty_flags{get_flags(compressed_auto.FileName({3, 0}))};
+        BOOST_CHECK(compressed_nonempty_flags & FS_COMPR_FL);
+        BOOST_CHECK(!(compressed_nonempty_flags & FS_NOCOW_FL));
+        open_file(compressed_enabled, {3, 0});
+        BOOST_CHECK_EQUAL(get_flags(compressed_enabled.FileName({3, 0})), compressed_nonempty_flags);
+        BOOST_REQUIRE_EQUAL(compressed_enabled.Allocate({4, 0}, 1, out_of_space), 4096U);
+        flags = get_flags(compressed_enabled.FileName({4, 0}));
+        BOOST_CHECK(!(flags & FS_COMPR_FL));
+        BOOST_CHECK(flags & FS_NOCOW_FL);
+    }
+}
+#endif
 
 BOOST_AUTO_TEST_CASE(flatfile_flush)
 {
