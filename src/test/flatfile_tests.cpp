@@ -159,7 +159,6 @@ BOOST_AUTO_TEST_CASE(flatfile_nocow)
     };
     if (btrfs && (dir_flags & (FS_NOCOW_FL | FS_COMPR_FL))) set_flags(dir, dir_flags & ~(FS_NOCOW_FL | FS_COMPR_FL));
 
-    using NoCowMode = FlatFileSeq::NoCowMode;
     FlatFileSeq generic{dir, "test", 4096};
     FlatFileSeq automatic{dir, "test", 4096, NoCowMode::Auto};
     FlatFileSeq disabled{dir, "test", 4096, NoCowMode::Disabled};

@@ -30,8 +30,10 @@ bool TruncateFile(FILE* file, unsigned int length);
 int RaiseFileDescriptorLimit(int nMinFD);
 void AllocateFileRange(FILE* file, unsigned int offset, unsigned int length);
 
-/** Set NOCOW on an empty file, optionally only on Btrfs while preserving compression. Errors are logged. */
-void SetFileNoCow(FILE* file, const fs::path& path, bool btrfs_only);
+enum class NoCowMode { Disabled, Auto, Forced };
+
+/** Set NOCOW on an empty file. Auto only applies to Btrfs and preserves compression. Errors are logged. */
+void SetFileNoCow(FILE* file, const fs::path& path, NoCowMode mode);
 
 /**
  * Rename src to dest.

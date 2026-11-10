@@ -10,6 +10,7 @@
 
 #include <serialize.h>
 #include <util/fs.h>
+#include <util/fs_helpers.h>
 
 struct FlatFilePos
 {
@@ -44,9 +45,6 @@ struct FlatFilePos
  */
 class FlatFileSeq
 {
-public:
-    enum class NoCowMode { Disabled, Auto, Forced };
-
 private:
     const fs::path m_dir;
     const char* const m_prefix;

@@ -212,8 +212,10 @@ int RaiseFileDescriptorLimit(int nMinFD)
 #endif
 }
 
-void SetFileNoCow(FILE* file, const fs::path& path, bool btrfs_only)
+void SetFileNoCow(FILE* file, const fs::path& path, NoCowMode mode)
 {
+    if (mode == NoCowMode::Disabled) return;
+    const bool btrfs_only{mode == NoCowMode::Auto};
 #ifdef __linux__
     const int fd{fileno(file)};
     struct stat status{};

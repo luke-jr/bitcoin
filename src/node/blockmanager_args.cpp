@@ -39,11 +39,11 @@ util::Result<void> ApplyArgsManOptions(const ArgsManager& args, BlockManager::Op
     if (auto value{args.GetBoolArg("-blocksxor")}) opts.use_xor = *value;
     if (auto value{args.GetArg("-setnocow")}) {
         if (*value == "auto") {
-            opts.blockfile_nocow = FlatFileSeq::NoCowMode::Auto;
+            opts.blockfile_nocow = NoCowMode::Auto;
         } else if (*value == "0") {
-            opts.blockfile_nocow = FlatFileSeq::NoCowMode::Disabled;
+            opts.blockfile_nocow = NoCowMode::Disabled;
         } else if (value->empty() || *value == "1" || *value == "blocks" || *value == "all") {
-            opts.blockfile_nocow = FlatFileSeq::NoCowMode::Forced;
+            opts.blockfile_nocow = NoCowMode::Forced;
         } else {
             return util::Error{strprintf(_("Invalid -setnocow value %s (expected auto, 0, 1, blocks, or all)."), *value)};
         }

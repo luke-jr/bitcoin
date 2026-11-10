@@ -46,7 +46,7 @@ FILE* FlatFileSeq::Open(const FlatFilePos& pos, bool read_only) const
         return nullptr;
     }
     if (!read_only && m_nocow != NoCowMode::Disabled) {
-        SetFileNoCow(file, path, /*btrfs_only=*/m_nocow == NoCowMode::Auto);
+        SetFileNoCow(file, path, m_nocow);
     }
     if (pos.nPos && fseek(file, pos.nPos, SEEK_SET)) {
         LogError("Unable to seek to position %u of %s", pos.nPos, fs::PathToString(path));
