@@ -249,11 +249,7 @@ void SetFileNoCow(FILE* file, const fs::path& path, NoCowMode mode)
         return false;
 #endif
     };
-    bool btrfs{false};
-    if (mode == NoCowMode::Auto) {
-        btrfs = is_btrfs();
-        if (!btrfs) return;
-    }
+    if (mode == NoCowMode::Auto && !is_btrfs()) return;
 
     int flags;
     if (ioctl(fd, FS_IOC_GETFLAGS, &flags) != 0) {
@@ -263,41 +259,43 @@ void SetFileNoCow(FILE* file, const fs::path& path, NoCowMode mode)
     if (flags & FS_NOCOW_FL) return;
     const int original_flags{flags};
     bool cleared_compression{false};
+    while (true) {
+        flags |= FS_NOCOW_FL;
+        const int result{ioctl(fd, FS_IOC_SETFLAGS, &flags)};
+        const int error{errno};
+        if (result == 0) {
+            if (ioctl(fd, FS_IOC_GETFLAGS, &flags) != 0) {
+                LogWarning("%s: Unable to verify NOCOW on %s: %s", __func__, fs::PathToString(path), SysErrorString(errno));
+                return;
+            }
+            if (flags & FS_NOCOW_FL) break;
+        }
 #ifdef FS_COMPR_FL
-    if (mode == NoCowMode::Forced && (flags & FS_COMPR_FL)) btrfs = is_btrfs();
-    if (btrfs && (flags & FS_COMPR_FL)) {
-        if (mode == NoCowMode::Auto) {
-            LogDebug(BCLog::BLOCKSTORAGE, "Preserving compression on %s\n", fs::PathToString(path));
-            return;
+        if (original_flags & FS_COMPR_FL) {
+            if (mode == NoCowMode::Auto) {
+                LogDebug(BCLog::BLOCKSTORAGE, "Preserving compression on %s\n", fs::PathToString(path));
+                return;
+            }
+            if (!cleared_compression && is_btrfs()) {
+                // Btrfs currently requires clearing compression in a separate ioctl before setting NOCOW.
+                flags = original_flags & ~FS_COMPR_FL;
+                if (ioctl(fd, FS_IOC_SETFLAGS, &flags) != 0) {
+                    LogWarning("%s: Unable to clear compression on %s: %s", __func__, fs::PathToString(path), SysErrorString(errno));
+                    return;
+                }
+                cleared_compression = true;
+                continue;
+            }
         }
-        // Btrfs does not replace compression with NOCOW in a single ioctl.
-        flags &= ~FS_COMPR_FL;
-        if (ioctl(fd, FS_IOC_SETFLAGS, &flags) != 0) {
-            LogWarning("%s: Unable to clear compression on %s: %s", __func__, fs::PathToString(path), SysErrorString(errno));
-            return;
-        }
-        cleared_compression = true;
-    }
 #endif
-    const auto restore_compression = [&] {
+        if (result != 0) {
+            LogWarning("%s: Unable to set NOCOW on %s: %s", __func__, fs::PathToString(path), SysErrorString(error));
+        } else {
+            LogWarning("%s: Filesystem did not retain NOCOW on %s", __func__, fs::PathToString(path));
+        }
         if (cleared_compression && ioctl(fd, FS_IOC_SETFLAGS, &original_flags) != 0) {
             LogWarning("%s: Unable to restore compression on %s: %s", __func__, fs::PathToString(path), SysErrorString(errno));
         }
-    };
-    flags |= FS_NOCOW_FL;
-    if (ioctl(fd, FS_IOC_SETFLAGS, &flags) != 0) {
-        const int error{errno};
-        LogWarning("%s: Unable to set NOCOW on %s: %s", __func__, fs::PathToString(path), SysErrorString(error));
-        restore_compression();
-        return;
-    }
-    if (ioctl(fd, FS_IOC_GETFLAGS, &flags) != 0) {
-        LogWarning("%s: Unable to verify NOCOW on %s: %s", __func__, fs::PathToString(path), SysErrorString(errno));
-        return;
-    }
-    if (!(flags & FS_NOCOW_FL)) {
-        LogWarning("%s: Filesystem did not retain NOCOW on %s", __func__, fs::PathToString(path));
-        restore_compression();
         return;
     }
     LogDebug(BCLog::BLOCKSTORAGE, "Set NOCOW on %s\n", fs::PathToString(path));
