@@ -42,10 +42,10 @@ util::Result<void> ApplyArgsManOptions(const ArgsManager& args, BlockManager::Op
             opts.blockfile_nocow.reset();
         } else if (*value == "0") {
             opts.blockfile_nocow = false;
-        } else if (value->empty() || *value == "1" || *value == "blocks") {
+        } else if (value->empty() || *value == "1" || *value == "blocks" || *value == "all") {
             opts.blockfile_nocow = true;
         } else {
-            return util::Error{strprintf(_("Invalid -setnocow value %s (expected auto, 0, 1, or blocks)."), *value)};
+            return util::Error{strprintf(_("Invalid -setnocow value %s (expected auto, 0, 1, blocks, or all)."), *value)};
         }
     }
 

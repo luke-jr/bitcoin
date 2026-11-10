@@ -60,7 +60,7 @@ def set_file_flags(path, flags):
 class BlocksNoCowTest(BitcoinTestFramework):
     def set_test_params(self):
         self.setup_clean_chain = True
-        self.num_nodes = 6
+        self.num_nodes = 7
 
     def setup_network(self):
         self.add_nodes(self.num_nodes)
@@ -68,7 +68,8 @@ class BlocksNoCowTest(BitcoinTestFramework):
         self.blocksdir.mkdir()
         self.compressed_auto = Path(self.options.tmpdir) / "compressed-auto"
         self.compressed_force = Path(self.options.tmpdir) / "compressed-force"
-        for path in (self.compressed_auto, self.compressed_force):
+        self.compressed_all = Path(self.options.tmpdir) / "compressed-all"
+        for path in (self.compressed_auto, self.compressed_force, self.compressed_all):
             path.mkdir()
             if supports_flag_ioctls() and is_btrfs(path):
                 flags = file_flags(path)
@@ -88,6 +89,7 @@ class BlocksNoCowTest(BitcoinTestFramework):
             ["-nosetnocow"],
             ["-setnocow=1"],
             [f"-blocksdir={self.compressed_auto}", "-setnocow=auto"],
+            [f"-blocksdir={self.compressed_all}", "-setnocow=all"],
         ])
 
     def run_test(self):
@@ -102,16 +104,17 @@ class BlocksNoCowTest(BitcoinTestFramework):
             self.nodes[3].blocks_path,
             self.nodes[4].blocks_path,
             self.compressed_auto / self.chain / "blocks",
+            self.compressed_all / self.chain / "blocks",
         ]
         for block_dir in block_dirs:
             assert (block_dir / "blk00000.dat").is_file()
             assert (block_dir / "rev00000.dat").is_file()
 
         self.stop_node(1)
-        for value in ("all", "blocks,wallets"):
+        for value in ("invalid", "blocks,wallets"):
             self.nodes[1].assert_start_raises_init_error(
                 [f"-setnocow={value}"],
-                f"Error: Invalid -setnocow value {value} (expected auto, 0, 1, or blocks).",
+                f"Error: Invalid -setnocow value {value} (expected auto, 0, 1, blocks, or all).",
             )
         self.start_node(1, ["-setnocow=auto"])
 
@@ -133,14 +136,14 @@ class BlocksNoCowTest(BitcoinTestFramework):
                 flags = file_flags(block_dir / name)
                 actual = bool(flags & FS_NOCOW_FL)
                 inherited_nocow = bool(parent_flags[i] & FS_NOCOW_FL)
-                if i in (2, 4) and not btrfs:
+                if i in (2, 4, 6) and not btrfs:
                     if not actual and not inherited_nocow:
                         assert "NOCOW" in (self.nodes[i].chain_path / "debug.log").read_text(encoding="utf-8")
                     continue
                 auto = i in (0, 5) and not (parent_flags[i] & FS_COMPR_FL)
-                expected = inherited_nocow or (btrfs and (auto or i in (2, 4)))
+                expected = inherited_nocow or (btrfs and (auto or i in (2, 4, 6)))
                 assert_equal(actual, expected)
-                if btrfs and i in (2, 5):
+                if btrfs and i in (2, 5, 6):
                     assert_equal(bool(flags & FS_COMPR_FL), i == 5)
 
         index_dir = self.nodes[0].chain_path / "indexes" / "blockfilter" / "basic"
