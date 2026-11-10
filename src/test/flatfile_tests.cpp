@@ -159,10 +159,11 @@ BOOST_AUTO_TEST_CASE(flatfile_nocow)
     };
     if (btrfs && (dir_flags & (FS_NOCOW_FL | FS_COMPR_FL))) set_flags(dir, dir_flags & ~(FS_NOCOW_FL | FS_COMPR_FL));
 
+    using NoCowMode = FlatFileSeq::NoCowMode;
     FlatFileSeq generic{dir, "test", 4096};
-    FlatFileSeq automatic{dir, "test", 4096, std::nullopt};
-    FlatFileSeq disabled{dir, "test", 4096, false};
-    FlatFileSeq enabled{dir, "test", 4096, true};
+    FlatFileSeq automatic{dir, "test", 4096, NoCowMode::Auto};
+    FlatFileSeq disabled{dir, "test", 4096, NoCowMode::Disabled};
+    FlatFileSeq enabled{dir, "test", 4096, NoCowMode::Forced};
     const auto open_file = [](const FlatFileSeq& seq, const FlatFilePos& pos, bool read_only = false) {
         AutoFile file{seq.Open(pos, read_only)};
         BOOST_REQUIRE(!file.IsNull());
@@ -216,7 +217,7 @@ BOOST_AUTO_TEST_CASE(flatfile_nocow)
         const auto inherited_dir = dir / "inherited";
         fs::create_directories(inherited_dir);
         set_flags(inherited_dir, get_flags(inherited_dir) | FS_NOCOW_FL);
-        FlatFileSeq inherited_disabled{inherited_dir, "test", 4096, false};
+        FlatFileSeq inherited_disabled{inherited_dir, "test", 4096, NoCowMode::Disabled};
         open_file(inherited_disabled, {0, 0});
         BOOST_CHECK(get_flags(inherited_disabled.FileName({0, 0})) & FS_NOCOW_FL);
         open_file(inherited_disabled, {0, 0});
@@ -225,9 +226,9 @@ BOOST_AUTO_TEST_CASE(flatfile_nocow)
         const auto compressed_dir = dir / "compressed";
         fs::create_directories(compressed_dir);
         set_flags(compressed_dir, get_flags(compressed_dir) | FS_COMPR_FL);
-        FlatFileSeq compressed_auto{compressed_dir, "test", 4096, std::nullopt};
-        FlatFileSeq compressed_disabled{compressed_dir, "test", 4096, false};
-        FlatFileSeq compressed_enabled{compressed_dir, "test", 4096, true};
+        FlatFileSeq compressed_auto{compressed_dir, "test", 4096, NoCowMode::Auto};
+        FlatFileSeq compressed_disabled{compressed_dir, "test", 4096, NoCowMode::Disabled};
+        FlatFileSeq compressed_enabled{compressed_dir, "test", 4096, NoCowMode::Forced};
 
         open_file(compressed_auto, {0, 0});
         int flags{get_flags(compressed_auto.FileName({0, 0}))};

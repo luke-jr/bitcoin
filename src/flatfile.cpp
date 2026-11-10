@@ -10,7 +10,7 @@
 #include <tinyformat.h>
 #include <util/fs_helpers.h>
 
-FlatFileSeq::FlatFileSeq(fs::path dir, const char* prefix, size_t chunk_size, std::optional<bool> nocow) :
+FlatFileSeq::FlatFileSeq(fs::path dir, const char* prefix, size_t chunk_size, NoCowMode nocow) :
     m_dir(std::move(dir)),
     m_prefix(prefix),
     m_chunk_size(chunk_size),
@@ -45,8 +45,8 @@ FILE* FlatFileSeq::Open(const FlatFilePos& pos, bool read_only) const
         LogError("Unable to open file %s", fs::PathToString(path));
         return nullptr;
     }
-    if (!read_only && m_nocow.value_or(true)) {
-        SetFileNoCow(file, path, /*btrfs_only=*/!m_nocow.has_value());
+    if (!read_only && m_nocow != NoCowMode::Disabled) {
+        SetFileNoCow(file, path, /*btrfs_only=*/m_nocow == NoCowMode::Auto);
     }
     if (pos.nPos && fseek(file, pos.nPos, SEEK_SET)) {
         LogError("Unable to seek to position %u of %s", pos.nPos, fs::PathToString(path));

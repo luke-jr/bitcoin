@@ -6,11 +6,11 @@
 #define BITCOIN_KERNEL_BLOCKMANAGER_OPTS_H
 
 #include <dbwrapper.h>
+#include <flatfile.h>
 #include <kernel/notifications_interface.h>
 #include <util/fs.h>
 
 #include <cstdint>
-#include <optional>
 
 class CChainParams;
 
@@ -28,7 +28,7 @@ struct BlockManagerOpts {
     uint64_t prune_target{0};
     int64_t prune_target_during_init{-1};
     bool fast_prune{false};
-    std::optional<bool> blockfile_nocow{};
+    FlatFileSeq::NoCowMode blockfile_nocow{FlatFileSeq::NoCowMode::Auto};
     const fs::path blocks_dir;
     Notifications& notifications;
     DBParams block_tree_db_params;
